@@ -1,9 +1,10 @@
 //! In-memory state: challenges, sessions, mailboxes and the key-package directory.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use crate::now_ms;
@@ -38,6 +39,9 @@ struct Inner {
     mailboxes: HashMap<String, Mailbox>,
     /// account ID -> device ID -> one-time key packages (TLS-encoded, opaque here).
     key_packages: HashMap<String, HashMap<String, VecDeque<Vec<u8>>>>,
+    /// SHA-256 of every key package ever accepted, so a replayed upload can't make one
+    /// claimable twice.
+    seen_key_packages: HashSet<[u8; 32]>,
     next_id: u64,
 }
 
@@ -110,13 +114,23 @@ impl Store {
         mailbox.notify.notify_waiters();
     }
 
-    /// Everything queued for a device, oldest first, without removing it.
-    pub fn peek(&self, device_id: &str, limit: usize) -> Vec<Queued> {
-        self.lock()
-            .mailboxes
-            .get(device_id)
-            .map(|m| m.messages.iter().take(limit).cloned().collect())
-            .unwrap_or_default()
+    /// The oldest messages queued for a device, without removing them: at most `limit`
+    /// of them and, past the first, at most `max_bytes` of payload in all.
+    pub fn peek(&self, device_id: &str, limit: usize, max_bytes: usize) -> Vec<Queued> {
+        let inner = self.lock();
+        let Some(m) = inner.mailboxes.get(device_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        for q in m.messages.iter().take(limit) {
+            bytes = bytes.saturating_add(q.payload.len());
+            if !out.is_empty() && bytes > max_bytes {
+                break;
+            }
+            out.push(q.clone());
+        }
+        out
     }
 
     pub fn notifier(&self, device_id: &str) -> Arc<Notify> {
@@ -134,12 +148,15 @@ impl Store {
         let Some(m) = inner.mailboxes.get_mut(device_id) else {
             return 0;
         };
+        let ids: HashSet<u64> = ids.iter().copied().collect();
         let before = m.messages.len();
         m.messages.retain(|q| !ids.contains(&q.id));
         before - m.messages.len()
     }
 
-    /// Adds key packages for one device, keeping at most `max`. Returns how many it now has.
+    /// Adds key packages for one device, keeping at most `max`. A package this server
+    /// has accepted before (still waiting, or already claimed) is ignored, so each can be
+    /// handed out once. Returns how many the device now has.
     pub fn add_key_packages(
         &self,
         account: &str,
@@ -148,6 +165,10 @@ impl Store {
         max: usize,
     ) -> usize {
         let mut inner = self.lock();
+        let packages: Vec<Vec<u8>> = packages
+            .into_iter()
+            .filter(|p| inner.seen_key_packages.insert(Sha256::digest(p).into()))
+            .collect();
         let list = inner
             .key_packages
             .entry(account.to_owned())
@@ -238,7 +259,7 @@ mod tests {
         s.lock().mailboxes.get_mut("dev").unwrap().messages[0].received_at_ms -= 31 * 86_400_000;
         s.enqueue("dev", b"newer".to_vec());
         s.sweep(Duration::from_secs(30 * 86_400));
-        let left = s.peek("dev", 10);
+        let left = s.peek("dev", 10, usize::MAX);
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].payload, b"newer");
     }
@@ -257,6 +278,26 @@ mod tests {
         let second = s.claim_key_packages("a");
         assert_eq!(second, vec![("d1".into(), vec![3])]);
         assert!(s.claim_key_packages("a").is_empty());
+    }
+
+    #[test]
+    fn a_replayed_key_package_is_not_handed_out_twice() {
+        let s = Store::default();
+        s.add_key_packages("a", "d1", vec![vec![1]], 10);
+        assert_eq!(s.claim_key_packages("a"), vec![("d1".into(), vec![1])]);
+        assert_eq!(s.add_key_packages("a", "d1", vec![vec![1], vec![1]], 10), 0);
+        assert!(s.claim_key_packages("a").is_empty());
+    }
+
+    #[test]
+    fn peek_stops_at_the_byte_budget_but_returns_at_least_one() {
+        let s = Store::default();
+        s.enqueue("dev", vec![0; 600]);
+        s.enqueue("dev", vec![0; 300]);
+        s.enqueue("dev", vec![0; 300]);
+        assert_eq!(s.peek("dev", 10, 100).len(), 1);
+        assert_eq!(s.peek("dev", 10, 900).len(), 2);
+        assert_eq!(s.peek("dev", 2, usize::MAX).len(), 2);
     }
 
     #[test]

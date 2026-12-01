@@ -336,6 +336,8 @@ pub async fn fetch(
     Query(params): Query<FetchParams>,
 ) -> ApiResult<wire::Mailbox> {
     const LIMIT: usize = 100;
+    /// Payload bytes per fetch (one larger message still goes through on its own).
+    const BYTE_BUDGET: usize = 4 * 1024 * 1024;
     let s = authed(&svc, &headers)?;
     let wait = Duration::from_secs(params.wait.unwrap_or(0)).min(svc.config.max_wait);
     let notify = svc.store.notifier(&s.device_id);
@@ -343,10 +345,10 @@ pub async fn fetch(
     tokio::pin!(notified);
     // Register interest before looking, so a message that lands in between still wakes us.
     notified.as_mut().enable();
-    let mut messages = svc.store.peek(&s.device_id, LIMIT);
+    let mut messages = svc.store.peek(&s.device_id, LIMIT, BYTE_BUDGET);
     if messages.is_empty() && !wait.is_zero() {
         let _ = tokio::time::timeout(wait, notified).await;
-        messages = svc.store.peek(&s.device_id, LIMIT);
+        messages = svc.store.peek(&s.device_id, LIMIT, BYTE_BUDGET);
     }
     Ok(Json(wire::Mailbox {
         messages: messages
