@@ -153,8 +153,26 @@ async fn main() {
     let served = endpoint.clone();
     tokio::select! {
         () = quic::serve(served, router(service)) => {}
-        _ = tokio::signal::ctrl_c() => {}
+        () = shutdown_signal() => {}
     }
     endpoint.close(0u32.into(), b"shutting down");
     endpoint.wait_idle().await;
+}
+
+/// Ctrl-C, or SIGTERM (what service managers and `kill` send). Closing the endpoint
+/// tells clients right away instead of letting them time out.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("can listen for SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
