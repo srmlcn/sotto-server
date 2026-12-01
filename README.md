@@ -25,6 +25,8 @@ storage (state is in memory; clients re-publish key packages when they reconnect
 sealed-sender delivery tokens and rate limits (milestone 5), the key transparency log
 (milestone 4), blobs, SFU and push.
 
+![The debug view: queued ciphertext per device, no senders](docs/debug-view.png)
+
 ## Run it
 
 ```sh
