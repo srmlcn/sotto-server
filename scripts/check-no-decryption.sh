@@ -6,7 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 banned='^(openmls[a-z_-]*|sotto-mls|sotto-identity|sotto-core|hpke[a-z-]*|hpke-rs[a-z-]*|chacha20poly1305|aes-gcm|aes-gcm-siv|xsalsa20poly1305|crypto_box|age|rusqlite|libsqlite3-sys) v'
-found=$(cargo tree --locked --workspace -e normal --prefix none | sort -u | grep -E "$banned" || true)
+# Resolve the tree first, so a cargo failure fails the check instead of reading as "none found".
+tree=$(cargo tree --locked --workspace -e normal --prefix none)
+found=$(printf '%s\n' "$tree" | sort -u | grep -E "$banned" || true)
 if [ -n "$found" ]; then
   echo "Decryption-capable crates in the server's dependency tree:" >&2
   echo "$found" >&2

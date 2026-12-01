@@ -286,3 +286,27 @@ async fn debug_view_is_off_by_default() {
     let (status, _) = call(&app, "GET", "/debug.json", None, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn recipient_ids_are_normalised_to_the_mailbox_key() {
+    let (app, _svc) = app(false);
+    let alice = Device::new(1);
+    let bob = Device::new(2);
+    let (ta, _) = sign_in(&app, &alice).await;
+    let (tb, bob_id) = sign_in(&app, &bob).await;
+
+    // Padding and case must not route the message to a mailbox nobody can open.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some(&ta),
+        Some(json!({
+            "messages": [{"to": format!(" {} ", bob_id.to_ascii_uppercase()), "payload": STANDARD.encode(b"x")}],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, got) = call(&app, "GET", "/v1/mailbox", Some(&tb), None).await;
+    assert_eq!(got["messages"].as_array().unwrap().len(), 1);
+}

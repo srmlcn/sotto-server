@@ -297,7 +297,7 @@ pub async fn send(
         if auth::base32_decode(&m.to).is_none_or(|b| b.len() != 10) {
             return Err(ApiError::bad("`to` is not a device ID"));
         }
-        decoded.push((m.to.to_ascii_lowercase(), payload));
+        decoded.push((m.to.trim().to_ascii_lowercase(), payload));
     }
     let accepted = decoded.len();
     for (to, payload) in decoded {
