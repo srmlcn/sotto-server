@@ -1,0 +1,16 @@
+[package]
+name = "sotto-server"
+description = "The Sotto server binary. Milestone 3 runs the delivery service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = "0.8"
+sotto-delivery = { path = "../delivery" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
