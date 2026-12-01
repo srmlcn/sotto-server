@@ -18,6 +18,24 @@ use crate::Service;
 pub mod wire {
     use serde::{Deserialize, Serialize};
 
+    /// One request on a QUIC stream (see [`crate::quic`]).
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct Request {
+        pub method: String,
+        pub path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub body: Option<serde_json::Value>,
+    }
+
+    /// The answer to a [`Request`]: an HTTP status code and a JSON body.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct Response {
+        pub status: u16,
+        pub body: serde_json::Value,
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Challenge {

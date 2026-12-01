@@ -17,6 +17,8 @@
 //! its device key and gets a short-lived session token. The server learns a device key
 //! and nothing else.
 //!
+//! Clients connect over QUIC ([`quic`]), which encrypts every connection with TLS 1.3.
+//!
 //! Everything lives in memory for now, so a restart empties the queues and directory
 //! (clients re-upload key packages when they reconnect). Persistent storage comes with
 //! the offline-queue work in milestone 5.
@@ -24,6 +26,7 @@
 mod api;
 mod auth;
 mod debug;
+pub mod quic;
 mod state;
 
 use std::sync::Arc;
@@ -87,9 +90,10 @@ impl Service {
     }
 }
 
-/// The HTTP routes.
+/// The API routes. Clients reach them over QUIC ([`quic::serve`]); tests can call
+/// them directly.
 pub fn router(service: Arc<Service>) -> Router {
-    let mut r = Router::new()
+    Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/v1/auth/challenge", post(api::challenge))
         .route("/v1/auth/session", post(api::session))
@@ -98,7 +102,14 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/v1/key-packages/claim", post(api::claim_key_packages))
         .route("/v1/messages", post(api::send))
         .route("/v1/mailbox", get(api::fetch))
-        .route("/v1/mailbox/ack", post(api::ack));
+        .route("/v1/mailbox/ack", post(api::ack))
+        .with_state(service)
+}
+
+/// The debug view (`/debug`, `/debug.json`), served over plain HTTP so a browser can
+/// open it. Empty unless `debug_view` is on; the binary only allows that on loopback.
+pub fn debug_router(service: Arc<Service>) -> Router {
+    let mut r = Router::new();
     if service.config.debug_view {
         r = r
             .route("/debug", get(debug::html))

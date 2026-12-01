@@ -14,7 +14,7 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use sotto_delivery::{router, Config, Service};
+use sotto_delivery::{debug_router, router, Config, Service};
 
 fn b32(b: &[u8]) -> String {
     data_encoding::BASE32_NOPAD.encode(b).to_ascii_lowercase()
@@ -117,7 +117,7 @@ fn app(debug: bool) -> (Router, Arc<Service>) {
         debug_view: debug,
         ..Config::default()
     });
-    (router(svc.clone()), svc)
+    (router(svc.clone()).merge(debug_router(svc.clone())), svc)
 }
 
 #[tokio::test]
