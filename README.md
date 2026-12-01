@@ -63,6 +63,18 @@ How a client decides it's talking to the real server:
 Anything else is refused, with the server's pin in the error so it can be checked and
 added.
 
+Sotto's own hosted server is stricter: the app ships with exactly two pins, the live
+key and an offline backup, and accepts nothing else (no CA certificates). Make both on
+your own machine, never on a server or CI:
+
+```sh
+sotto-server keygen --out live-key     # copy live-key/tls-key.pem to the server's --data-dir
+sotto-server keygen --out backup-key   # move backup-key/ to offline storage
+```
+
+Each prints a pin; both go in `PRODUCTION_PINS` in sotto-core. Rotation is in
+sotto-desktop's RELEASING.md.
+
 ## API
 
 Over QUIC with ALPN `sotto/1`. Each request is one bidirectional stream: the client

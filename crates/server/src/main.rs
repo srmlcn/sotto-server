@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! sotto-server [--listen 127.0.0.1:8787] [--data-dir DIR] [--debug-view]
+//! sotto-server keygen --out DIR
 //! ```
 //!
 //! The delivery service is served over QUIC (UDP) on `--listen`. QUIC always encrypts:
@@ -20,6 +21,7 @@ use sotto_delivery::quic::{self, Identity};
 use sotto_delivery::{debug_router, router, Config, Service};
 
 const USAGE: &str = "usage: sotto-server [--listen ADDR:PORT] [--data-dir DIR] [--debug-view]
+       sotto-server keygen --out DIR
 
   --listen ADDR:PORT   where to listen, QUIC over UDP (default 127.0.0.1:8787)
   --data-dir DIR       where the server's TLS key lives (default ./sotto-server-data).
@@ -27,7 +29,28 @@ const USAGE: &str = "usage: sotto-server [--listen ADDR:PORT] [--data-dir DIR] [
                        impostor to them.
   --debug-view         serve http://ADDR:PORT/debug (plain HTTP on the same port
                        number, TCP), which lists every queued ciphertext.
-                       Only allowed on a loopback address.";
+                       Only allowed on a loopback address.
+
+  keygen --out DIR     create a new server key in DIR (refuses to overwrite) and
+                       print its pin. Run it on your own machine, twice: once for
+                       the live key, once for the offline backup. See RELEASING.md.";
+
+/// `sotto-server keygen --out DIR`.
+fn keygen(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut out = None;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--out" => out = Some(PathBuf::from(args.next().ok_or("--out needs a folder")?)),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let out = out.ok_or("keygen needs --out DIR")?;
+    let id = Identity::create_in(&out)?;
+    println!("new server key: {}", out.join("tls-key.pem").display());
+    println!("pin: {}", id.pin);
+    println!("The key file is secret. The pin is public: it goes in the app's pin list.");
+    Ok(())
+}
 
 struct Args {
     listen: SocketAddr,
@@ -71,6 +94,13 @@ fn fail(msg: String) -> ! {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("keygen") {
+        if let Err(e) = keygen(std::env::args().skip(2)) {
+            eprintln!("{e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+        return;
+    }
     let Args {
         listen,
         data_dir,

@@ -87,6 +87,19 @@ impl Identity {
         self.cert.as_ref()
     }
 
+    /// Creates a new key in `dir` and fails if one is already there. For
+    /// `sotto-server keygen`: the production key and its offline backup.
+    pub fn create_in(dir: &Path) -> Result<Self, String> {
+        let key_path = dir.join(KEY_FILE);
+        if key_path.exists() {
+            return Err(format!(
+                "{} already exists; not overwriting it",
+                key_path.display()
+            ));
+        }
+        Self::load_or_create(dir)
+    }
+
     fn from_key(key: rcgen::KeyPair) -> Result<Self, String> {
         let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
             .map_err(|e| e.to_string())?;
