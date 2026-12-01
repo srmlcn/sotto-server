@@ -161,8 +161,13 @@ pub async fn serve(endpoint: quinn::Endpoint, router: Router) {
             let Ok(conn) = incoming.await else { return };
             while let Ok((send, recv)) = conn.accept_bi().await {
                 let router = router.clone();
+                let conn = conn.clone();
                 tokio::spawn(async move {
-                    let _ = handle_stream(router, send, recv).await;
+                    // A long-polling fetch ends as soon as its client goes away.
+                    tokio::select! {
+                        _ = handle_stream(router, send, recv) => {}
+                        _ = conn.closed() => {}
+                    }
                 });
             }
         });
