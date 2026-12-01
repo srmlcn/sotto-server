@@ -1,0 +1,288 @@
+//! The HTTP API end to end: sign in with a device key, publish and claim key packages,
+//! send, long-poll, acknowledge, and the debug view.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use ed25519_dalek::Signer as _;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use sotto_delivery::{router, Config, Service};
+
+fn b32(b: &[u8]) -> String {
+    data_encoding::BASE32_NOPAD.encode(b).to_ascii_lowercase()
+}
+
+struct Device {
+    key: p256::ecdsa::SigningKey,
+    account: ed25519_dalek::SigningKey,
+}
+
+impl Device {
+    fn new(seed: u8) -> Self {
+        Self {
+            key: p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap(),
+            account: ed25519_dalek::SigningKey::from_bytes(&[seed; 32]),
+        }
+    }
+    fn public(&self) -> Vec<u8> {
+        self.key
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec()
+    }
+    fn account_id(&self) -> String {
+        b32(self.account.verifying_key().as_bytes())
+    }
+    fn certificate(&self) -> Value {
+        let dk = self.public();
+        let mut m = b"sotto/device-certificate/v1".to_vec();
+        m.extend_from_slice(self.account.verifying_key().as_bytes());
+        m.push(dk.len() as u8);
+        m.extend_from_slice(&dk);
+        m.extend_from_slice(&42u64.to_be_bytes());
+        json!({
+            "accountKey": self.account_id(),
+            "deviceKey": b32(&dk),
+            "issuedAtMs": 42,
+            "signature": b32(&self.account.sign(&m).to_bytes()),
+        })
+    }
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string())),
+        None => req.body(Body::empty()),
+    }
+    .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v = if bytes.is_empty() || !bytes.starts_with(b"{") {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, v)
+}
+
+async fn sign_in(app: &Router, d: &Device) -> (String, String) {
+    let (_, c) = call(app, "POST", "/v1/auth/challenge", None, None).await;
+    let challenge = STANDARD.decode(c["challenge"].as_str().unwrap()).unwrap();
+    let mut msg = b"sotto/delivery-auth/v1".to_vec();
+    msg.extend_from_slice(&challenge);
+    let sig: p256::ecdsa::Signature = d.key.sign(&msg);
+    let (status, s) = call(
+        app,
+        "POST",
+        "/v1/auth/session",
+        None,
+        Some(json!({
+            "deviceKey": b32(&d.public()),
+            "challenge": c["challenge"],
+            "signature": STANDARD.encode(sig.to_der().as_bytes()),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    (
+        s["token"].as_str().unwrap().to_owned(),
+        s["deviceId"].as_str().unwrap().to_owned(),
+    )
+}
+
+fn app(debug: bool) -> (Router, Arc<Service>) {
+    let svc = Service::new(Config {
+        debug_view: debug,
+        ..Config::default()
+    });
+    (router(svc.clone()), svc)
+}
+
+#[tokio::test]
+async fn bad_signatures_and_reused_challenges_are_refused() {
+    let (app, _) = app(false);
+    let d = Device::new(3);
+    let (_, c) = call(&app, "POST", "/v1/auth/challenge", None, None).await;
+    let challenge = STANDARD.decode(c["challenge"].as_str().unwrap()).unwrap();
+    // Signed without the domain separator.
+    let sig: p256::ecdsa::Signature = d.key.sign(&challenge);
+    let req = json!({
+        "deviceKey": b32(&d.public()),
+        "challenge": c["challenge"],
+        "signature": STANDARD.encode(sig.to_der().as_bytes()),
+    });
+    let (status, _) = call(&app, "POST", "/v1/auth/session", None, Some(req.clone())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // The challenge is spent even though the attempt failed.
+    let (status, _) = call(&app, "POST", "/v1/auth/session", None, Some(req)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&app, "GET", "/v1/mailbox", Some("nope"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn key_packages_need_a_valid_certificate_for_the_signed_in_device() {
+    let (app, _) = app(false);
+    let alice = Device::new(1);
+    let bob = Device::new(2);
+    let (ta, _) = sign_in(&app, &alice).await;
+
+    // Bob's certificate uploaded from Alice's session.
+    let (status, _) = call(
+        &app,
+        "PUT",
+        "/v1/key-packages",
+        Some(&ta),
+        Some(json!({
+            "certificate": bob.certificate(), "keyPackages": [STANDARD.encode(b"kp")],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A forged certificate.
+    let mut cert = alice.certificate();
+    cert["issuedAtMs"] = json!(43);
+    let (status, _) = call(
+        &app,
+        "PUT",
+        "/v1/key-packages",
+        Some(&ta),
+        Some(json!({
+            "certificate": cert, "keyPackages": [STANDARD.encode(b"kp")],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, v) = call(
+        &app,
+        "PUT",
+        "/v1/key-packages",
+        Some(&ta),
+        Some(json!({
+            "certificate": alice.certificate(),
+            "keyPackages": [STANDARD.encode(b"kp1"), STANDARD.encode(b"kp2")],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["count"], 2);
+
+    let (tb, _) = sign_in(&app, &bob).await;
+    let (_, v) = call(
+        &app,
+        "POST",
+        "/v1/key-packages/claim",
+        Some(&tb),
+        Some(json!({"account": alice.account_id()})),
+    )
+    .await;
+    assert_eq!(v["keyPackages"][0]["keyPackage"], STANDARD.encode(b"kp1"));
+    let (_, v) = call(&app, "GET", "/v1/key-packages/count", Some(&ta), None).await;
+    assert_eq!(v["count"], 1);
+}
+
+#[tokio::test]
+async fn messages_queue_until_acknowledged_and_long_polls_wake() {
+    let (app, svc) = app(true);
+    let alice = Device::new(1);
+    let bob = Device::new(2);
+    let (ta, _) = sign_in(&app, &alice).await;
+    let (tb, bob_id) = sign_in(&app, &bob).await;
+
+    // Bob waits; Alice sends while he's waiting.
+    let waiter = {
+        let app = app.clone();
+        let tb = tb.clone();
+        tokio::spawn(async move { call(&app, "GET", "/v1/mailbox?wait=10", Some(&tb), None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some(&ta),
+        Some(json!({
+            "messages": [{"to": bob_id, "payload": STANDARD.encode(b"opaque bytes")}],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, got) = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    let msgs = got["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["payload"], STANDARD.encode(b"opaque bytes"));
+
+    // Still there (and in the debug view) until acknowledged.
+    let (_, dump) = call(&app, "GET", "/debug.json", None, None).await;
+    assert_eq!(dump["mailboxes"][0]["messages"][0]["size"], 12);
+    let (status, html) = {
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/debug").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let s = resp.status();
+        (
+            s,
+            String::from_utf8(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap(),
+        )
+    };
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(&format!("Mailbox {bob_id}")));
+
+    let id = msgs[0]["id"].as_str().unwrap();
+    let (_, v) = call(
+        &app,
+        "POST",
+        "/v1/mailbox/ack",
+        Some(&tb),
+        Some(json!({"ids": [id]})),
+    )
+    .await;
+    assert_eq!(v["accepted"], 1);
+    let (_, got) = call(&app, "GET", "/v1/mailbox", Some(&tb), None).await;
+    assert!(got["messages"].as_array().unwrap().is_empty());
+    assert!(svc.store.snapshot().mailboxes.is_empty());
+}
+
+#[tokio::test]
+async fn debug_view_is_off_by_default() {
+    let (app, _) = app(false);
+    let (status, _) = call(&app, "GET", "/debug.json", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
