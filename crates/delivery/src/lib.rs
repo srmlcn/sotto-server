@@ -5,8 +5,12 @@
 //! - **Device mailboxes.** Clients post MLS ciphertext addressed to device IDs. The
 //!   server queues each payload in that device's mailbox until the device fetches and
 //!   acknowledges it, or until it is 30 days old. Queued entries record only the payload,
-//!   its size and when it arrived. The sender is authenticated to stop anonymous abuse,
-//!   but is not stored with the message (full sealed sender arrives in milestone 5).
+//!   its size and when it arrived.
+//! - **Sealed sender.** Conversation traffic is posted without a session, with each
+//!   recipient's delivery token (whose hash the recipient registered), so the server
+//!   never learns who sent it. Friend requests are the exception: they come from a
+//!   signed-in device so they can be rate-limited. The server also orders group commits:
+//!   the first commit for a group's epoch wins (see `mls_header`).
 //! - **Key-package directory.** Each device uploads a batch of one-time MLS key
 //!   packages together with its device certificate. Anyone starting a conversation with
 //!   that account claims one package per device. The server checks the certificate's
@@ -26,12 +30,12 @@
 //! Mailboxes and key packages live in memory for now, so a restart empties them
 //! (clients re-upload key packages when they reconnect). The key log is kept in an
 //! append-only file by the binary, because a log that starts over looks like a
-//! rewritten history to every client. Persistent storage comes with
-//! the offline-queue work in milestone 5.
+//! rewritten history to every client.
 
 mod api;
 mod auth;
 mod debug;
+mod mls_header;
 pub mod quic;
 mod state;
 
@@ -44,7 +48,7 @@ use axum::Router;
 pub use api::wire;
 pub use ed25519_dalek::SigningKey as KtSigningKey;
 pub use sotto_kt_log::{load_or_create_key as load_or_create_kt_key, KtLog};
-pub use state::Store;
+pub use state::{Stats, Store};
 
 /// The delivery service's settings.
 #[derive(Debug, Clone)]
@@ -62,6 +66,17 @@ pub struct Config {
     pub session_ttl: Duration,
     /// Longest a mailbox fetch may wait for new mail.
     pub max_wait: Duration,
+    /// Friend requests one device may send per day.
+    pub requests_per_day: usize,
+    /// Friend requests one device may receive per day.
+    pub requests_per_recipient_per_day: usize,
+    /// Most payloads in one friend request (one person's devices).
+    pub max_request_payloads: usize,
+    /// Most payloads in one sealed send.
+    pub max_sealed_payloads: usize,
+    /// A mailbox holding this many messages takes no more sealed mail until its device
+    /// catches up.
+    pub max_queued: usize,
 }
 
 impl Default for Config {
@@ -73,6 +88,11 @@ impl Default for Config {
             max_key_packages: 100,
             session_ttl: Duration::from_secs(60 * 60),
             max_wait: Duration::from_secs(30),
+            requests_per_day: 20,
+            requests_per_recipient_per_day: 50,
+            max_request_payloads: 20,
+            max_sealed_payloads: 200,
+            max_queued: 10_000,
         }
     }
 }
@@ -134,7 +154,9 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/v1/key-packages", put(api::upload_key_packages))
         .route("/v1/key-packages/count", get(api::key_package_count))
         .route("/v1/key-packages/claim", post(api::claim_key_packages))
-        .route("/v1/messages", post(api::send))
+        .route("/v1/requests", post(api::send_request))
+        .route("/v1/sealed", post(api::send_sealed))
+        .route("/v1/mailbox/token", put(api::set_token))
         .route("/v1/mailbox", get(api::fetch))
         .route("/v1/mailbox/ack", post(api::ack))
         .route("/v1/kt/head", get(api::kt_head))

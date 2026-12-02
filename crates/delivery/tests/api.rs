@@ -12,6 +12,7 @@ use base64::Engine;
 use ed25519_dalek::Signer as _;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use sha2::Digest as _;
 use tower::ServiceExt;
 
 use sotto_delivery::{debug_router, router, Config, Service};
@@ -223,7 +224,7 @@ async fn messages_queue_until_acknowledged_and_long_polls_wake() {
     let (status, _) = call(
         &app,
         "POST",
-        "/v1/messages",
+        "/v1/requests",
         Some(&ta),
         Some(json!({
             "messages": [{"to": bob_id, "payload": STANDARD.encode(b"opaque bytes")}],
@@ -299,7 +300,7 @@ async fn recipient_ids_are_normalised_to_the_mailbox_key() {
     let (status, _) = call(
         &app,
         "POST",
-        "/v1/messages",
+        "/v1/requests",
         Some(&ta),
         Some(json!({
             "messages": [{"to": format!(" {} ", bob_id.to_ascii_uppercase()), "payload": STANDARD.encode(b"x")}],
@@ -430,4 +431,89 @@ async fn devices_are_logged_and_usernames_claimed_in_the_key_log() {
     assert_eq!(e["entries"].as_array().unwrap().len(), 3);
     let (s, _) = call(&app, "GET", "/v1/kt/head", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+/// A `PrivateMessage` header as MLS encodes it, followed by stand-in ciphertext.
+fn private_message(group: &[u8], epoch: u64, content_type: u8, filler: u8) -> Vec<u8> {
+    let mut b = vec![0, 1, 0, 2, group.len() as u8];
+    b.extend_from_slice(group);
+    b.extend_from_slice(&epoch.to_be_bytes());
+    b.push(content_type);
+    b.extend_from_slice(&[filler; 40]);
+    b
+}
+
+#[tokio::test]
+async fn sealed_sends_need_no_session_but_the_recipients_token() {
+    let (app, svc) = app(false);
+    let bob = Device::new(2);
+    let (tb, bob_id) = sign_in(&app, &bob).await;
+    let token = [7u8; 32];
+    let verifier = sha2::Sha256::digest(token);
+    let (status, _) = call(
+        &app,
+        "PUT",
+        "/v1/mailbox/token",
+        Some(&tb),
+        Some(json!({"verifier": STANDARD.encode(verifier)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let send = |token: [u8; 32], payload: Vec<u8>| {
+        let app = app.clone();
+        let bob_id = bob_id.clone();
+        async move {
+            call(
+                &app,
+                "POST",
+                "/v1/sealed",
+                None,
+                Some(json!({"messages": [{
+                    "to": bob_id,
+                    "token": STANDARD.encode(token),
+                    "payload": STANDARD.encode(payload),
+                }]})),
+            )
+            .await
+        }
+    };
+    // Wrong token: not queued.
+    let (status, v) = send([8; 32], private_message(b"g", 1, 1, 0)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["accepted"], 0);
+    assert_eq!(v["rejected"][0], bob_id);
+    // Not an MLS message: refused.
+    let (status, _) = send(token, b"plain".to_vec()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Right token, no session: queued.
+    let (_, v) = send(token, private_message(b"g", 1, 1, 0)).await;
+    assert_eq!(v["accepted"], 1);
+    // Two commits for epoch 1: the first wins, the second is told to catch up.
+    let (status, _) = send(token, private_message(b"g", 1, 3, 1)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, v) = send(token, private_message(b"g", 1, 3, 2)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    let (_, got) = call(&app, "GET", "/v1/mailbox", Some(&tb), None).await;
+    assert_eq!(got["messages"].as_array().unwrap().len(), 2);
+    let stats = svc.store.stats();
+    assert_eq!((stats.requests, stats.sealed), (0, 2));
+}
+
+#[tokio::test]
+async fn friend_requests_are_limited_per_day() {
+    let svc = Service::new(Config {
+        requests_per_day: 1,
+        ..Config::default()
+    });
+    let app = router(svc.clone());
+    let (ta, _) = sign_in(&app, &Device::new(1)).await;
+    let (_, bob_id) = sign_in(&app, &Device::new(2)).await;
+    let body = json!({"messages": [{"to": bob_id, "payload": STANDARD.encode(b"w")}]});
+    let (status, _) = call(&app, "POST", "/v1/requests", Some(&ta), Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, "POST", "/v1/requests", Some(&ta), Some(body.clone())).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, _) = call(&app, "POST", "/v1/requests", None, Some(body)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
