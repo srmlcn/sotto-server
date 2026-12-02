@@ -249,7 +249,10 @@ pub async fn upload_key_packages(
         packages.push(kp);
     }
     // Every device that can be messaged is in the key log, so contacts can check it.
-    svc.kt().add_device(cert).map_err(|e| ApiError::bad(e.0))?;
+    let logged = cert.clone();
+    svc.with_kt(move |kt| kt.add_device(&logged))
+        .await
+        .map_err(|e| ApiError::bad(e.0))?;
     let count = svc.store.add_key_packages(
         &auth::account_id(&checked.account),
         &s.device_id,
@@ -376,7 +379,7 @@ pub async fn kt_head(
     Query(p): Query<SinceParams>,
 ) -> ApiResult<wire::kt::View> {
     authed(&svc, &headers)?;
-    Ok(Json(svc.kt().view(p.since)))
+    Ok(Json(svc.with_kt(move |kt| kt.view(p.since)).await))
 }
 
 pub async fn kt_lookup(
@@ -385,8 +388,8 @@ pub async fn kt_lookup(
     Json(req): Json<wire::kt::Lookup>,
 ) -> ApiResult<wire::kt::LookupResult> {
     authed(&svc, &headers)?;
-    svc.kt()
-        .lookup(&req)
+    svc.with_kt(move |kt| kt.lookup(&req))
+        .await
         .map(Json)
         .map_err(|e| ApiError::bad(e.0))
 }
@@ -405,16 +408,19 @@ pub async fn kt_claim(
         return Err(ApiError::bad("claims must come from the signing device"));
     }
     let username = req.claim.username.clone();
-    let mut kt = svc.kt();
-    kt.claim(req.claim)
-        .map_err(|e| ApiError(StatusCode::CONFLICT, e.0))?;
-    kt.lookup(&wire::kt::Lookup {
-        username: Some(username),
-        account: None,
-        since: req.since,
+    let since = req.since;
+    svc.with_kt(move |kt| {
+        kt.claim(req.claim)
+            .map_err(|e| ApiError(StatusCode::CONFLICT, e.0))?;
+        kt.lookup(&wire::kt::Lookup {
+            username: Some(username),
+            account: None,
+            since,
+        })
+        .map(Json)
+        .map_err(|e| ApiError::bad(e.0))
     })
-    .map(Json)
-    .map_err(|e| ApiError::bad(e.0))
+    .await
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -429,8 +435,8 @@ pub async fn kt_consistency(
     Query(p): Query<RangeParams>,
 ) -> ApiResult<wire::kt::Consistency> {
     authed(&svc, &headers)?;
-    svc.kt()
-        .consistency(p.from, p.to)
+    svc.with_kt(move |kt| kt.consistency(p.from, p.to))
+        .await
         .map(|proof| Json(wire::kt::Consistency { proof }))
         .map_err(|e| ApiError::bad(e.0))
 }
@@ -448,6 +454,6 @@ pub async fn kt_entries(
 ) -> ApiResult<wire::kt::Entries> {
     authed(&svc, &headers)?;
     Ok(Json(wire::kt::Entries {
-        entries: svc.kt().entries(p.start, p.count),
+        entries: svc.with_kt(move |kt| kt.entries(p.start, p.count)).await,
     }))
 }

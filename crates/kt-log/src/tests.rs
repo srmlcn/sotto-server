@@ -304,3 +304,38 @@ fn a_tampered_log_file_is_refused() {
     let err = KtLog::open(&path, key).unwrap_err();
     assert!(err.contains("line 4"), "{err}");
 }
+
+#[test]
+fn a_second_writer_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kt-log.jsonl");
+    let key = SigningKey::from_bytes(&[9; 32]);
+    let first = KtLog::open(&path, key.clone()).unwrap();
+    let err = KtLog::open(&path, key.clone()).unwrap_err();
+    assert!(err.contains("in use"), "{err}");
+    drop(first);
+    KtLog::open(&path, key).unwrap();
+}
+
+#[test]
+fn a_last_line_without_a_newline_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kt-log.jsonl");
+    let key = SigningKey::from_bytes(&[9; 32]);
+    let (bob, eve) = (Person::new(2), Person::new(3));
+    {
+        let mut l = KtLog::open(&path, key.clone()).unwrap();
+        l.add_device(&bob.cert()).unwrap();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.trim_end()).unwrap();
+    let before = {
+        let mut l = KtLog::open(&path, key.clone()).unwrap();
+        assert_eq!(l.size(), 1);
+        l.add_device(&eve.cert()).unwrap();
+        l.head().clone()
+    };
+    let l = KtLog::open(&path, key).unwrap();
+    assert_eq!(l.size(), 2);
+    assert_eq!(l.head().log_root, before.log_root);
+}

@@ -106,6 +106,18 @@ impl Service {
         self.kt.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Runs `f` on the key log from a blocking thread: an append waits for the disk,
+    /// and requests queued behind it shouldn't hold up the async workers.
+    pub async fn with_kt<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut KtLog) -> T + Send + 'static,
+    ) -> T {
+        let svc = self.clone();
+        tokio::task::spawn_blocking(move || f(&mut svc.kt()))
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    }
+
     /// Deletes expired messages, challenges and sessions. The binary runs this hourly.
     pub fn sweep(&self) {
         self.store.sweep(self.config.message_ttl);

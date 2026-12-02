@@ -25,7 +25,7 @@ pub mod map;
 pub mod merkle;
 pub mod wire;
 
-use std::io::{BufRead, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD;
@@ -76,7 +76,17 @@ pub struct KtLog {
     map: Map,
     key: SigningKey,
     head: wire::SignedHead,
-    file: Option<std::fs::File>,
+    file: Option<LogFile>,
+}
+
+/// The open log file: locked against other writers for as long as it's open.
+struct LogFile {
+    file: std::fs::File,
+    /// Bytes known to be on disk, all whole lines.
+    committed: u64,
+    /// Set when a failed write couldn't be undone: the file's end is unknown, so
+    /// nothing more is appended until the server restarts and replays it.
+    stuck: bool,
 }
 
 impl std::fmt::Debug for KtLog {
@@ -110,36 +120,56 @@ impl KtLog {
     }
 
     /// Opens the log file at `path` (creating it if missing), replays it and appends to
-    /// it from then on. Refuses a file holding an entry that breaks the rules.
+    /// it from then on. Refuses a file holding an entry that breaks the rules, and a
+    /// file another process has open: two writers would sign two different histories.
     pub fn open(path: &Path, key: SigningKey) -> Result<Self, String> {
-        let mut log = Self::in_memory(key);
-        match std::fs::File::open(path) {
-            Ok(f) => {
-                for (i, line) in std::io::BufReader::new(f).lines().enumerate() {
-                    let line = line.map_err(|e| format!("can't read {}: {e}", path.display()))?;
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let entry: Entry = serde_json::from_str(&line)
-                        .map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))?;
-                    let change = log
-                        .state
-                        .check(&entry)
-                        .map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))?;
-                    log.push(line.into_bytes(), change);
-                }
+        let shown = path.display();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path)
+            .map_err(|e| format!("can't open {shown}: {e}"))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(format!("{shown} is in use by another server"))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("can't lock {shown}: {e}")),
         }
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|e| format!("can't read {shown}: {e}"))?;
+        let mut log = Self::in_memory(key);
+        for (i, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: Entry =
+                serde_json::from_str(line).map_err(|e| format!("{shown} line {}: {e}", i + 1))?;
+            let change = log
+                .state
+                .check(&entry)
+                .map_err(|e| format!("{shown} line {}: {e}", i + 1))?;
+            log.push(line.as_bytes().to_vec(), change);
+        }
+        // A last line with no newline (an entry whose write was cut short after its
+        // JSON was complete) gets one, so the next entry starts on its own line.
+        if !text.is_empty() && !text.ends_with('\n') {
+            file.write_all(b"\n")
+                .and_then(|()| file.sync_data())
+                .map_err(|e| format!("can't repair {shown}: {e}"))?;
+        }
+        let committed = file
+            .metadata()
+            .map_err(|e| format!("can't read {shown}: {e}"))?
+            .len();
         log.sign_head();
-        log.file = Some(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|e| format!("can't open {}: {e}", path.display()))?,
-        );
+        log.file = Some(LogFile {
+            file,
+            committed,
+            stuck: false,
+        });
         Ok(log)
     }
 
@@ -184,11 +214,27 @@ impl KtLog {
     fn append(&mut self, entry: &Entry, change: Change) -> Result<(), Invalid> {
         let bytes = entry.encode();
         if let Some(f) = self.file.as_mut() {
+            let unsaved = || Invalid("the key log couldn't be saved".into());
+            if f.stuck {
+                return Err(unsaved());
+            }
             let mut line = bytes.clone();
             line.push(b'\n');
-            f.write_all(&line)
-                .and_then(|()| f.sync_data())
-                .map_err(|_| Invalid("the key log couldn't be saved".into()))?;
+            if f.file
+                .write_all(&line)
+                .and_then(|()| f.file.sync_data())
+                .is_err()
+            {
+                // Cut off whatever part of the line made it, so the file stays the
+                // log as served. If even that fails, stop appending.
+                f.stuck = f
+                    .file
+                    .set_len(f.committed)
+                    .and_then(|()| f.file.sync_data())
+                    .is_err();
+                return Err(unsaved());
+            }
+            f.committed += line.len() as u64;
         }
         self.push(bytes, change);
         self.sign_head();
