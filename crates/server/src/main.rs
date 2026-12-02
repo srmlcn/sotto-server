@@ -8,6 +8,9 @@
 //! The delivery service is served over QUIC (UDP) on `--listen`. QUIC always encrypts:
 //! on first start the server creates a TLS key and self-signed certificate in
 //! `--data-dir` and prints its pin, the hash clients check the server's key against.
+//! The key transparency log lives in `--data-dir` too (`kt-log.jsonl`, append-only),
+//! signed by `kt-signing.key`. Keep both: a log that starts over, or a new log key,
+//! makes every client warn that the log was rewritten.
 //! Request logging is off: the server prints its address and pin at startup and nothing
 //! else.
 
@@ -18,22 +21,30 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use sotto_delivery::quic::{self, Identity};
-use sotto_delivery::{debug_router, router, Config, Service};
+use sotto_delivery::{debug_router, router, Config, KtLog, Service};
 
 const USAGE: &str = "usage: sotto-server [--listen ADDR:PORT] [--data-dir DIR] [--debug-view]
        sotto-server keygen --out DIR
 
   --listen ADDR:PORT   where to listen, QUIC over UDP (default 127.0.0.1:8787)
-  --data-dir DIR       where the server's TLS key lives (default ./sotto-server-data).
-                       Keep it: clients pin this key, and a new one looks like an
-                       impostor to them.
+  --data-dir DIR       where the server's TLS key, key log and log signing key live
+                       (default ./sotto-server-data). Keep it: clients pin the TLS
+                       key and remember the log, so losing either looks like an
+                       attack to them.
   --debug-view         serve http://ADDR:PORT/debug (plain HTTP on the same port
                        number, TCP), which lists every queued ciphertext.
                        Only allowed on a loopback address.
 
-  keygen --out DIR     create a new server key in DIR (refuses to overwrite) and
-                       print its pin. Run it on your own machine, twice: once for
+  keygen --out DIR     create a new server key and key log signing key in DIR
+                       (refuses to overwrite) and print the pin. Run it on your own machine, twice: once for
                        the live key, once for the offline backup. See RELEASING.md.";
+
+const KT_KEY_FILE: &str = "kt-signing.key";
+const KT_LOG_FILE: &str = "kt-log.jsonl";
+
+fn sotto_kt_log_key(path: &std::path::Path) -> Result<sotto_delivery::KtSigningKey, String> {
+    sotto_delivery::load_or_create_kt_key(path)
+}
 
 /// `sotto-server keygen --out DIR`.
 fn keygen(mut args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -46,7 +57,16 @@ fn keygen(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let out = out.ok_or("keygen needs --out DIR")?;
     let id = Identity::create_in(&out)?;
+    let kt = out.join(KT_KEY_FILE);
+    if kt.exists() {
+        return Err(format!(
+            "{} already exists; not overwriting it",
+            kt.display()
+        ));
+    }
+    sotto_kt_log_key(&kt)?;
     println!("new server key: {}", out.join("tls-key.pem").display());
+    println!("new key log signing key: {}", kt.display());
     println!("pin: {}", id.pin);
     println!("The key file is secret. The pin is public: it goes in the app's pin list.");
     Ok(())
@@ -116,7 +136,12 @@ async fn main() {
         }
     };
     let debug_view = config.debug_view;
-    let service = Service::new(config);
+    let kt_key = sotto_kt_log_key(&data_dir.join(KT_KEY_FILE))
+        .unwrap_or_else(|e| fail(format!("can't set up the key log signing key: {e}")));
+    let kt = KtLog::open(&data_dir.join(KT_LOG_FILE), kt_key)
+        .unwrap_or_else(|e| fail(format!("can't open the key log: {e}")));
+    let kt_size = kt.size();
+    let service = Service::with_log(config, kt);
 
     let sweeper = service.clone();
     tokio::spawn(async move {
@@ -136,6 +161,7 @@ async fn main() {
         env!("CARGO_PKG_VERSION")
     );
     println!("server key pin: {}", id.pin);
+    println!("key log: {kt_size} entries");
     println!("  clients on this machine trust it on first connect; elsewhere use");
     println!("  sotto://HOST:PORT#{}", id.pin);
 

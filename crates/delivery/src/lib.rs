@@ -13,14 +13,20 @@
 //!   signature so nobody can fill someone else's directory, but clients verify every
 //!   package themselves and never trust the server's word for whose key it is.
 //!
+//! It also serves the **key transparency log** ([`sotto_kt_log`]): every device that
+//! uploads key packages is logged, usernames are claimed there, and every lookup comes
+//! with proofs against a signed tree head, so clients can check what they're told.
+//!
 //! Authentication is a signed challenge: the device signs a fresh random challenge with
 //! its device key and gets a short-lived session token. The server learns a device key
 //! and nothing else.
 //!
 //! Clients connect over QUIC ([`quic`]), which encrypts every connection with TLS 1.3.
 //!
-//! Everything lives in memory for now, so a restart empties the queues and directory
-//! (clients re-upload key packages when they reconnect). Persistent storage comes with
+//! Mailboxes and key packages live in memory for now, so a restart empties them
+//! (clients re-upload key packages when they reconnect). The key log is kept in an
+//! append-only file by the binary, because a log that starts over looks like a
+//! rewritten history to every client. Persistent storage comes with
 //! the offline-queue work in milestone 5.
 
 mod api;
@@ -29,13 +35,15 @@ mod debug;
 pub mod quic;
 mod state;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::routing::{get, post, put};
 use axum::Router;
 
 pub use api::wire;
+pub use ed25519_dalek::SigningKey as KtSigningKey;
+pub use sotto_kt_log::{load_or_create_key as load_or_create_kt_key, KtLog};
 pub use state::Store;
 
 /// The delivery service's settings.
@@ -74,14 +82,28 @@ impl Default for Config {
 pub struct Service {
     pub config: Config,
     pub store: Store,
+    /// The key transparency log. Public so tests can play a misbehaving operator.
+    pub kt: Mutex<KtLog>,
 }
 
 impl Service {
+    /// A service with an in-memory key log under a fresh key. For tests.
     pub fn new(config: Config) -> Arc<Self> {
+        let key = sotto_kt_log::generate_key().expect("the OS has randomness");
+        Self::with_log(config, KtLog::in_memory(key))
+    }
+
+    pub fn with_log(config: Config, kt: KtLog) -> Arc<Self> {
         Arc::new(Self {
             config,
             store: Store::default(),
+            kt: Mutex::new(kt),
         })
+    }
+
+    pub fn kt(&self) -> MutexGuard<'_, KtLog> {
+        // A panic mid-append leaves the log as the file has it; keep serving.
+        self.kt.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Deletes expired messages, challenges and sessions. The binary runs this hourly.
@@ -103,6 +125,11 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/v1/messages", post(api::send))
         .route("/v1/mailbox", get(api::fetch))
         .route("/v1/mailbox/ack", post(api::ack))
+        .route("/v1/kt/head", get(api::kt_head))
+        .route("/v1/kt/lookup", post(api::kt_lookup))
+        .route("/v1/kt/username", post(api::kt_claim))
+        .route("/v1/kt/consistency", get(api::kt_consistency))
+        .route("/v1/kt/entries", get(api::kt_entries))
         .with_state(service)
 }
 

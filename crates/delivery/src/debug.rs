@@ -42,6 +42,38 @@ pub struct DebugKeyPackages {
 pub struct DebugDump {
     pub mailboxes: Vec<DebugMailbox>,
     pub key_packages: Vec<DebugKeyPackages>,
+    /// The key transparency log: public by design, shown in full.
+    pub key_log: DebugKeyLog,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugKeyLog {
+    pub log_key: String,
+    pub head: crate::wire::kt::SignedHead,
+    pub entries: Vec<serde_json::Value>,
+}
+
+fn key_log(svc: &Service) -> DebugKeyLog {
+    let kt = svc.kt();
+    let mut entries = Vec::new();
+    let mut start = 0;
+    loop {
+        let page = kt.entries(start, sotto_kt_log::MAX_ENTRIES_PER_CALL as u64);
+        if page.is_empty() {
+            break;
+        }
+        start += page.len() as u64;
+        entries.extend(page.iter().filter_map(|e| {
+            let bytes = STANDARD.decode(e).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        }));
+    }
+    DebugKeyLog {
+        log_key: kt.public_key(),
+        head: kt.head().clone(),
+        entries,
+    }
 }
 
 fn dump(svc: &Service) -> DebugDump {
@@ -72,6 +104,7 @@ fn dump(svc: &Service) -> DebugDump {
                 key_packages: kps.iter().map(|k| STANDARD.encode(k)).collect(),
             })
             .collect(),
+        key_log: key_log(svc),
     }
 }
 
@@ -150,6 +183,33 @@ pub async fn html(State(svc): State<Arc<Service>>) -> Html<String> {
             esc(dev),
             kps.len()
         );
+    }
+    let log = key_log(&svc);
+    let _ = write!(
+        body,
+        "</table><h2>Key log ({} entries)</h2><p>Public by design: every device and username, \
+         append-only. Tree head signed by <code>{}</code>: log root <code>{}</code>, map root <code>{}</code>.</p>\
+         <table><tr><th>#</th><th>Entry</th></tr>",
+        log.head.tree_size,
+        esc(&log.log_key),
+        esc(&log.head.log_root),
+        esc(&log.head.map_root)
+    );
+    for (i, e) in log.entries.iter().enumerate() {
+        let text = match e["type"].as_str() {
+            Some("username") => format!(
+                "username <b>@{}</b> claimed by account <code>{}</code>",
+                esc(e["claim"]["username"].as_str().unwrap_or("?")),
+                esc(e["claim"]["account"].as_str().unwrap_or("?"))
+            ),
+            Some("device") => format!(
+                "device <code>{}</code> added to account <code>{}</code>",
+                esc(e["certificate"]["deviceKey"].as_str().unwrap_or("?")),
+                esc(e["certificate"]["accountKey"].as_str().unwrap_or("?"))
+            ),
+            _ => esc(&e.to_string()),
+        };
+        let _ = write!(body, "<tr><td>{i}</td><td>{text}</td></tr>");
     }
     body.push_str("</table><p class=muted>Raw data: <a href=\"/debug.json\">/debug.json</a>. Reload to refresh.</p>");
     Html(format!(

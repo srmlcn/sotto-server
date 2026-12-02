@@ -1,6 +1,6 @@
 [package]
 name = "sotto-server"
-description = "The Sotto server binary. Milestone 3 runs the delivery service."
+description = "The Sotto server binary: the delivery service and the key transparency log."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
