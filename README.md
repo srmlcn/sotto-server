@@ -4,7 +4,7 @@ Server side of Sotto, an end-to-end encrypted chat app whose promise is "we run 
 servers and we provably can't read anything." The servers route and hold ciphertext.
 They never get a key.
 
-## Status: milestone 3 (local DMs)
+## Status: milestone 4 (key transparency)
 
 `sotto-server` runs the **delivery service** (`crates/delivery`):
 
@@ -22,14 +22,27 @@ They never get a key.
   the key's **pin** (base64url SHA-256 of its public key). Clients trust it by pin, not
   by certificate authority, so nobody has to buy or request a certificate. See
   [Server trust](#server-trust).
+- **Key transparency log** (`crates/kt-log`). Every device certificate and every
+  username claim goes into an append-only Merkle log, and a sparse Merkle map holds each
+  account's current devices and each username's current owner. Every signed tree head
+  commits to both roots, so a lookup comes with a proof that the answer is the same one
+  everyone else gets. Clients check each answer, keep the last head they trusted per
+  server, demand a consistency proof for every newer one, and pass heads to each other
+  inside their encrypted messages. A server that rewrites the log, rolls it back, or
+  hands one person a different key than everyone else gets caught. Rules the log
+  enforces: usernames are 3 to 32 of `a-z 0-9 _ .`, unique ignoring case, claimed by a
+  device-signed request; after a rename the old name stays reserved for its previous
+  owner for 30 days.
 - **Debug view** (`--debug-view`, loopback only): `/debug` shows every queued ciphertext
   as a hex dump and `/debug.json` as raw data, so anyone can see there's nothing readable.
+  It also lists the key log's entries.
   It's plain HTTP (TCP, same port number) so a browser can open it.
 
-Not yet: persistent
-storage (state is in memory; clients re-publish key packages when they reconnect),
-sealed-sender delivery tokens and rate limits (milestone 5), the key transparency log
-(milestone 4), blobs, SFU and push.
+Not yet: persistent storage for mailboxes and key packages (they are in memory;
+clients re-publish key packages when they reconnect; the key log is the one thing
+written to disk), private lookups (the server sees which username or account is
+looked up), sealed-sender delivery tokens and rate limits (milestone 5), blobs, SFU
+and push.
 
 ![The debug view: queued ciphertext per device, no senders](docs/debug-view.png)
 
@@ -42,8 +55,17 @@ cargo run --release -p sotto-server -- --debug-view
 # debug view: http://127.0.0.1:8787/debug
 ```
 
-The key is kept in `./sotto-server-data/` (change with `--data-dir`). Keep it: a new
-key looks like an impostor to clients that already pinned the old one.
+Everything the server keeps is in `./sotto-server-data/` (change with `--data-dir`):
+
+| File | What it is | If it's lost |
+| --- | --- | --- |
+| `tls-key.pem`, `tls-cert.pem` | The server's TLS key and self-signed certificate | Clients that pinned the old key refuse the server |
+| `kt-signing.key` | Signs the key log's tree heads | Every client warns that the log was rewritten |
+| `kt-log.jsonl` | The key log, appended to as it grows | Every client warns that the log was rewritten |
+
+Keep all of them, and back up `kt-signing.key` and `kt-log.jsonl` together: from a
+client's point of view, a server that forgot its log is indistinguishable from one
+that is lying about it.
 
 Then start two copies of the desktop app with different data directories (see the
 [desktop README](https://github.com/srmlcn/sotto-desktop)) and message between them.
@@ -68,9 +90,13 @@ key and an offline backup, and accepts nothing else (no CA certificates). Make b
 your own machine, never on a server or CI:
 
 ```sh
-sotto-server keygen --out live-key     # copy live-key/tls-key.pem to the server's --data-dir
+sotto-server keygen --out live-key     # copy live-key/* to the server's --data-dir
 sotto-server keygen --out backup-key   # move backup-key/ to offline storage
 ```
+
+`keygen` also makes a key log signing key (`kt-signing.key`) in the same folder. Only
+the live one is used; the log key isn't pinned in the app, clients learn it on first
+connect.
 
 Each prints a pin; both go in `PRODUCTION_PINS` in sotto-core. Rotation is in
 sotto-desktop's RELEASING.md.
@@ -94,6 +120,15 @@ as clients print them. Everything except `/health`, `/v1/auth/*` and `/debug*` n
 | `POST /v1/messages` | `{messages: [{to, payload}]}` → `{accepted}` |
 | `GET /v1/mailbox?wait=N` | → `{messages: [{id, payload, receivedAtMs}]}`; waits up to N s (max 30) when empty |
 | `POST /v1/mailbox/ack` | `{ids[]}` → `{accepted}`; deletes them |
+| `GET /v1/kt/head?since=N` | → `{logKey, head, consistency[]}`: the signed tree head, with a consistency proof from size N |
+| `POST /v1/kt/lookup` | `{username?, account?, since}` → the head plus map proofs, with records: for a username, the name and its owner's account; for an account, that account; for both, the name and that account (so a client can tell a rename from a name given away) |
+| `POST /v1/kt/username` | `{claim, since}` → like a lookup of the new name. `409` if it's taken or invalid. The claim is signed by one of the account's logged devices. |
+| `GET /v1/kt/consistency?from=A&to=B` | → `{proof[]}` between two sizes |
+| `GET /v1/kt/entries?start=S&count=C` | → `{entries[]}`, for clients and auditors replaying the log |
+
+The key log's hashes, signed messages and entry encodings are frozen formats,
+documented in `crates/kt-log/src/` (`lib.rs`, `entry.rs`, `map.rs`) and re-implemented by `sotto-kt` in
+sotto-core.
 
 ## Rules
 

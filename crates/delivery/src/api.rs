@@ -60,15 +60,10 @@ pub mod wire {
         pub expires_in_secs: u64,
     }
 
+    /// Key transparency bodies.
+    pub use sotto_kt_log::wire as kt;
     /// A device certificate exactly as `sotto-identity` serializes it.
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct Certificate {
-        pub account_key: String,
-        pub device_key: String,
-        pub issued_at_ms: u64,
-        pub signature: String,
-    }
+    pub use sotto_kt_log::wire::Certificate;
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -241,17 +236,9 @@ pub async fn upload_key_packages(
 ) -> ApiResult<wire::KeyPackageCount> {
     let s = authed(&svc, &headers)?;
     let cert = &req.certificate;
-    let account = auth::base32_decode(&cert.account_key)
-        .ok_or_else(|| ApiError::bad("accountKey is not base32"))?;
-    let device = auth::base32_decode(&cert.device_key)
-        .ok_or_else(|| ApiError::bad("deviceKey is not base32"))?;
-    let sig = auth::base32_decode(&cert.signature)
-        .ok_or_else(|| ApiError::bad("signature is not base32"))?;
-    if auth::device_id(&device) != s.device_id {
+    let checked = cert.check().map_err(|e| ApiError::bad(e.0))?;
+    if auth::device_id(&checked.device_key) != s.device_id {
         return Err(ApiError::bad("certificate is for another device"));
-    }
-    if !auth::verify_certificate(&account, &device, cert.issued_at_ms, &sig) {
-        return Err(ApiError::bad("certificate signature is invalid"));
     }
     let mut packages = Vec::with_capacity(req.key_packages.len());
     for kp in &req.key_packages {
@@ -261,8 +248,13 @@ pub async fn upload_key_packages(
         }
         packages.push(kp);
     }
+    // Every device that can be messaged is in the key log, so contacts can check it.
+    let logged = cert.clone();
+    svc.with_kt(move |kt| kt.add_device(&logged))
+        .await
+        .map_err(|e| ApiError::bad(e.0))?;
     let count = svc.store.add_key_packages(
-        &auth::account_id(&account),
+        &auth::account_id(&checked.account),
         &s.device_id,
         packages,
         svc.config.max_key_packages,
@@ -371,4 +363,97 @@ pub async fn ack(
     let ids: Vec<u64> = req.ids.iter().filter_map(|i| i.parse().ok()).collect();
     let accepted = svc.store.ack(&s.device_id, &ids);
     Ok(Json(wire::Accepted { accepted }))
+}
+
+// ---- Key transparency ----------------------------------------------------------------
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SinceParams {
+    #[serde(default)]
+    since: u64,
+}
+
+pub async fn kt_head(
+    State(svc): State<Arc<Service>>,
+    headers: HeaderMap,
+    Query(p): Query<SinceParams>,
+) -> ApiResult<wire::kt::View> {
+    authed(&svc, &headers)?;
+    Ok(Json(svc.with_kt(move |kt| kt.view(p.since)).await))
+}
+
+pub async fn kt_lookup(
+    State(svc): State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(req): Json<wire::kt::Lookup>,
+) -> ApiResult<wire::kt::LookupResult> {
+    authed(&svc, &headers)?;
+    svc.with_kt(move |kt| kt.lookup(&req))
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::bad(e.0))
+}
+
+/// Logs a username claim from the signed-in device, then answers like a lookup of the
+/// account, so the client can check its new state in the same round trip.
+pub async fn kt_claim(
+    State(svc): State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(req): Json<wire::kt::ClaimRequest>,
+) -> ApiResult<wire::kt::LookupResult> {
+    let s = authed(&svc, &headers)?;
+    let device = auth::base32_decode(&req.claim.device_key)
+        .ok_or_else(|| ApiError::bad("deviceKey is not base32"))?;
+    if auth::device_id(&device) != s.device_id {
+        return Err(ApiError::bad("claims must come from the signing device"));
+    }
+    let username = req.claim.username.clone();
+    let since = req.since;
+    svc.with_kt(move |kt| {
+        kt.claim(req.claim)
+            .map_err(|e| ApiError(StatusCode::CONFLICT, e.0))?;
+        kt.lookup(&wire::kt::Lookup {
+            username: Some(username),
+            account: None,
+            since,
+        })
+        .map(Json)
+        .map_err(|e| ApiError::bad(e.0))
+    })
+    .await
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RangeParams {
+    from: u64,
+    to: u64,
+}
+
+pub async fn kt_consistency(
+    State(svc): State<Arc<Service>>,
+    headers: HeaderMap,
+    Query(p): Query<RangeParams>,
+) -> ApiResult<wire::kt::Consistency> {
+    authed(&svc, &headers)?;
+    svc.with_kt(move |kt| kt.consistency(p.from, p.to))
+        .await
+        .map(|proof| Json(wire::kt::Consistency { proof }))
+        .map_err(|e| ApiError::bad(e.0))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct EntriesParams {
+    start: u64,
+    count: u64,
+}
+
+pub async fn kt_entries(
+    State(svc): State<Arc<Service>>,
+    headers: HeaderMap,
+    Query(p): Query<EntriesParams>,
+) -> ApiResult<wire::kt::Entries> {
+    authed(&svc, &headers)?;
+    Ok(Json(wire::kt::Entries {
+        entries: svc.with_kt(move |kt| kt.entries(p.start, p.count)).await,
+    }))
 }

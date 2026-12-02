@@ -310,3 +310,124 @@ async fn recipient_ids_are_normalised_to_the_mailbox_key() {
     let (_, got) = call(&app, "GET", "/v1/mailbox", Some(&tb), None).await;
     assert_eq!(got["messages"].as_array().unwrap().len(), 1);
 }
+
+fn claim(d: &Device, name: &str, at: u64) -> Value {
+    let mut m = b"sotto/username-claim/v1".to_vec();
+    m.extend_from_slice(d.account.verifying_key().as_bytes());
+    m.push(name.len() as u8);
+    m.extend_from_slice(name.as_bytes());
+    m.extend_from_slice(&at.to_be_bytes());
+    let sig: p256::ecdsa::Signature = d.key.sign(&m);
+    json!({
+        "account": d.account_id(),
+        "username": name,
+        "deviceKey": b32(&d.public()),
+        "signedAtMs": at,
+        "signature": STANDARD.encode(sig.to_der().as_bytes()),
+    })
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[tokio::test]
+async fn devices_are_logged_and_usernames_claimed_in_the_key_log() {
+    let (app, _) = app(false);
+    let (bob, eve) = (Device::new(5), Device::new(6));
+    let (tb, _) = sign_in(&app, &bob).await;
+    let (te, _) = sign_in(&app, &eve).await;
+
+    // Claiming before the device is logged fails.
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/v1/kt/username",
+        Some(&tb),
+        Some(json!({ "claim": claim(&bob, "bob", now_ms()) })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    for (d, t) in [(&bob, &tb), (&eve, &te)] {
+        let (s, _) = call(
+            &app,
+            "PUT",
+            "/v1/key-packages",
+            Some(t),
+            Some(json!({ "certificate": d.certificate(), "keyPackages": [STANDARD.encode([d.public()[1]; 8])] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    let (_, head) = call(&app, "GET", "/v1/kt/head", Some(&tb), None).await;
+    assert_eq!(head["head"]["treeSize"], 2);
+
+    let (s, r) = call(
+        &app,
+        "POST",
+        "/v1/kt/username",
+        Some(&tb),
+        Some(json!({ "claim": claim(&bob, "bob", now_ms()), "since": 2 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["head"]["treeSize"], 3);
+    assert_eq!(r["consistency"].as_array().unwrap().len(), 1);
+    assert_eq!(r["account"]["record"]["username"], "bob");
+
+    // Eve can't take it, nor sign a claim for Bob from her session.
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/v1/kt/username",
+        Some(&te),
+        Some(json!({ "claim": claim(&eve, "bob", now_ms()) })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/v1/kt/username",
+        Some(&te),
+        Some(json!({ "claim": claim(&bob, "bobby", now_ms()) })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (_, r) = call(
+        &app,
+        "POST",
+        "/v1/kt/lookup",
+        Some(&te),
+        Some(json!({ "username": "BOB" })),
+    )
+    .await;
+    assert_eq!(r["name"]["record"]["account"], bob.account_id());
+    assert_eq!(r["account"]["record"]["devices"][0], bob.certificate());
+
+    let (_, c) = call(
+        &app,
+        "GET",
+        "/v1/kt/consistency?from=1&to=3",
+        Some(&te),
+        None,
+    )
+    .await;
+    assert_eq!(c["proof"].as_array().unwrap().len(), 2);
+    let (_, e) = call(
+        &app,
+        "GET",
+        "/v1/kt/entries?start=0&count=10",
+        Some(&te),
+        None,
+    )
+    .await;
+    assert_eq!(e["entries"].as_array().unwrap().len(), 3);
+    let (s, _) = call(&app, "GET", "/v1/kt/head", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}

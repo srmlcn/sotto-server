@@ -1,0 +1,26 @@
+[package]
+name = "sotto-kt-log"
+description = "Sotto's key transparency log: an append-only Merkle log of device certificates and username claims, with a verifiable map of each account's current state. Verifies signatures; decrypts nothing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+data-encoding = "2"
+# Ed25519: verifies device certificates (root key) and signs tree heads (log key).
+ed25519-dalek = "2"
+getrandom = "0.2"
+# P-256: verifies username claims, which devices sign.
+p256 = { version = "0.13", features = ["ecdsa"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
