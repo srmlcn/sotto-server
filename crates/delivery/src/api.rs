@@ -12,7 +12,7 @@ use base64::Engine;
 
 use sha2::{Digest, Sha256};
 
-use crate::state::{RequestLimit, SealedItem, SealedOutcome, Session};
+use crate::state::{RequestLimits, RequestRefused, SealedItem, SealedOutcome, Session};
 use crate::{auth, mls_header, Service};
 
 /// Request and response bodies. Clients mirror these in `sotto-core`.
@@ -369,27 +369,49 @@ pub async fn send_request(
     }
     let mut items = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
-        items.push((device_id_of(&m.to)?, payload_of(&svc, &m.payload)?));
+        let payload = payload_of(&svc, &m.payload)?;
+        // A friend request is a DM's Welcome and messages inside that DM. Commits and
+        // anything in a group go sealed, where the server orders commits; letting them
+        // through here would get around that.
+        match mls_header::parse(&payload) {
+            Some(mls_header::Kind::Welcome) => {}
+            Some(mls_header::Kind::Group {
+                group,
+                commit: false,
+                ..
+            }) if !group.starts_with(mls_header::GROUP_ID_PREFIX) => {}
+            _ => {
+                return Err(ApiError::bad(
+                    "a friend request carries only a direct message's Welcome and messages",
+                ))
+            }
+        }
+        items.push((device_id_of(&m.to)?, payload));
     }
+    let limits = RequestLimits {
+        per_sender: svc.config.requests_per_day,
+        per_recipient: svc.config.requests_per_recipient_per_day,
+        max_queued: svc.config.max_queued,
+    };
     let accepted = svc
         .store
-        .send_request(
-            &s.device_id,
-            items,
-            svc.config.requests_per_day,
-            svc.config.requests_per_recipient_per_day,
-        )
-        .map_err(|limit| {
-            ApiError(
+        .send_request(&s.device_id, items, limits)
+        .map_err(|why| match why {
+            RequestRefused::Sender => ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
-                match limit {
-                    RequestLimit::Sender => "too many friend requests today; try again tomorrow",
-                    RequestLimit::Recipient => {
-                        "that person has had too many friend requests today; try again tomorrow"
-                    }
-                }
-                .into(),
-            )
+                "too many friend requests today; try again tomorrow".into(),
+            ),
+            RequestRefused::Recipient => ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "that person has had too many friend requests today; try again tomorrow".into(),
+            ),
+            RequestRefused::Full => ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "that person's mailbox is full; try again later".into(),
+            ),
+            RequestRefused::NotOnePerson => {
+                ApiError::bad("a friend request reaches the devices of one account")
+            }
         })?;
     Ok(Json(wire::Accepted { accepted }))
 }

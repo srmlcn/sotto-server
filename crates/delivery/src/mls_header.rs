@@ -6,6 +6,10 @@
 //! when two members commit at the same time, the first commit for an epoch wins and the
 //! other sender is told to process it and try again.
 
+/// Group IDs of multi-person groups start with this (set by sotto-mls); any other
+/// group is a direct message.
+pub const GROUP_ID_PREFIX: &[u8] = b"sotto/group/v1:";
+
 /// What the server can tell about a payload without any keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
