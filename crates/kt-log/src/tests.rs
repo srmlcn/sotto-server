@@ -222,6 +222,13 @@ fn bad_claims_are_refused() {
     let mut forged = eve.claim("bob", t);
     forged.account = entry::base32(&bob.account());
     assert!(l.claim(forged).is_err());
+    // Keys spelled other than as clients print them (an auditor compares text).
+    let mut upper = bob.claim("bob", t);
+    upper.device_key = upper.device_key.to_ascii_uppercase();
+    assert!(l.claim(upper).is_err());
+    let mut padded = bob.claim("bob", t);
+    padded.account = format!(" {}", padded.account);
+    assert!(l.claim(padded).is_err());
     // Too far from the server's clock.
     assert!(l
         .claim(bob.claim("bob", t - 2 * entry::CLAIM_CLOCK_SKEW_MS))

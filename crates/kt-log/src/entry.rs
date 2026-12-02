@@ -314,7 +314,16 @@ impl State {
     }
 
     fn check_claim(&self, claim: &Claim, logged_at_ms: u64) -> Result<Change, Invalid> {
+        // Keys in a claim are spelled exactly as clients print them, so an auditor
+        // comparing them as text agrees with this check.
+        let canonical = |s: &str, b: &[u8]| {
+            data_encoding::BASE32_NOPAD
+                .encode(b)
+                .eq_ignore_ascii_case(s)
+                && !s.bytes().any(|c| c.is_ascii_uppercase())
+        };
         let account: [u8; 32] = base32_decode(&claim.account)
+            .filter(|b| canonical(&claim.account, b))
             .and_then(|b| b.try_into().ok())
             .ok_or_else(|| Invalid("account is not an account ID".into()))?;
         check_username(&claim.username)?;
@@ -323,7 +332,8 @@ impl State {
             .get(&account)
             .ok_or_else(|| Invalid("that account has no device in the log yet".into()))?;
         let device = base32_decode(&claim.device_key)
-            .ok_or_else(|| Invalid("deviceKey is not base32".into()))?;
+            .filter(|b| canonical(&claim.device_key, b))
+            .ok_or_else(|| Invalid("deviceKey is not a lowercase base32 device key".into()))?;
         if !acct.devices.iter().any(|(_, c)| c.device_key == device) {
             return Err(Invalid(
                 "the signing device isn't one of this account's devices".into(),
