@@ -346,3 +346,24 @@ fn a_last_line_without_a_newline_is_repaired() {
     assert_eq!(l.size(), 2);
     assert_eq!(l.head().log_root, before.log_root);
 }
+
+#[test]
+fn a_lookup_by_name_and_account_answers_both() {
+    let mut l = log();
+    let (bob, eve) = (Person::new(2), Person::new(3));
+    l.add_device(&bob.cert()).unwrap();
+    l.add_device(&eve.cert()).unwrap();
+    l.claim(bob.claim("bob", now_ms())).unwrap();
+    let r = l
+        .lookup(&wire::Lookup {
+            username: Some("bob".into()),
+            account: Some(entry::base32(&eve.account())),
+            since: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        r.name.unwrap().record.unwrap().account,
+        entry::base32(&bob.account())
+    );
+    assert_eq!(r.account.unwrap().account, entry::base32(&eve.account()));
+}

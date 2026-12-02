@@ -121,7 +121,7 @@ as clients print them. Everything except `/health`, `/v1/auth/*` and `/debug*` n
 | `GET /v1/mailbox?wait=N` | → `{messages: [{id, payload, receivedAtMs}]}`; waits up to N s (max 30) when empty |
 | `POST /v1/mailbox/ack` | `{ids[]}` → `{accepted}`; deletes them |
 | `GET /v1/kt/head?since=N` | → `{logKey, head, consistency[]}`: the signed tree head, with a consistency proof from size N |
-| `POST /v1/kt/lookup` | `{username?, account?, since}` → the head plus a map proof for the name and/or the account, with its record |
+| `POST /v1/kt/lookup` | `{username?, account?, since}` → the head plus map proofs, with records: for a username, the name and its owner's account; for an account, that account; for both, the name and that account (so a client can tell a rename from a name given away) |
 | `POST /v1/kt/username` | `{claim, since}` → like a lookup of the new name. `409` if it's taken or invalid. The claim is signed by one of the account's logged devices. |
 | `GET /v1/kt/consistency?from=A&to=B` | → `{proof[]}` between two sizes |
 | `GET /v1/kt/entries?start=S&count=C` | → `{entries[]}`, for clients and auditors replaying the log |

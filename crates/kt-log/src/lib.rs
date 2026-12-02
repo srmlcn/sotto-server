@@ -361,32 +361,41 @@ impl KtLog {
         }
     }
 
-    /// Answers a lookup by username (with its owner's account, if the name is in use)
-    /// or by account ID.
+    /// Answers a lookup by username (with its owner's account, if the name is in use),
+    /// by account ID, or by both (each proved at the same head, so a client can tell a
+    /// rename from a name given away).
     pub fn lookup(&self, req: &wire::Lookup) -> Result<wire::LookupResult, Invalid> {
         let view = self.view(req.since);
+        let account = match &req.account {
+            Some(acct) => Some(
+                entry::base32_decode(acct)
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .ok_or_else(|| Invalid("that isn't an account ID".into()))?,
+            ),
+            None => None,
+        };
         if let Some(name) = &req.username {
             let name = name.trim().trim_start_matches('@').to_lowercase();
             if name.is_empty() || name.len() > entry::MAX_USERNAME {
                 return Err(Invalid("that isn't a username".into()));
             }
             let np = self.lookup_name(&name);
-            let account = self
-                .state
-                .names
-                .get(&name)
-                .filter(|o| o.released_at_ms == 0)
-                .map(|o| self.lookup_account(&o.account));
+            let account = match account {
+                Some(a) => Some(self.lookup_account(&a)),
+                None => self
+                    .state
+                    .names
+                    .get(&name)
+                    .filter(|o| o.released_at_ms == 0)
+                    .map(|o| self.lookup_account(&o.account)),
+            };
             return Ok(wire::LookupResult {
                 view,
                 name: Some(np),
                 account,
             });
         }
-        if let Some(acct) = &req.account {
-            let key: [u8; 32] = entry::base32_decode(acct)
-                .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| Invalid("that isn't an account ID".into()))?;
+        if let Some(key) = account {
             return Ok(wire::LookupResult {
                 view,
                 name: None,
