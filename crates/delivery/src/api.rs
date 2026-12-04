@@ -142,8 +142,8 @@ pub mod wire {
     #[serde(rename_all = "camelCase")]
     pub struct SealedSend {
         pub messages: Vec<SealedOutgoing>,
-        /// Required with a commit: proof the sender is in the group at the commit's
-        /// epoch.
+        /// With a commit: proof the sender is in the group at the commit's epoch. Needed
+        /// to claim the epoch, not to resend the commit that won it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub epoch_key: Option<EpochKey>,
     }
@@ -488,23 +488,24 @@ pub async fn send_sealed(
     let claim = match commit {
         None => None,
         Some((group, epoch, hash)) => {
-            let k = req
-                .epoch_key
-                .as_ref()
-                .ok_or_else(|| ApiError::bad("a commit needs its epoch key"))?;
-            let key = b64(&k.key, "epoch key")?;
-            if key.len() != 32 {
-                return Err(ApiError::bad("epoch key is not 32 bytes"));
-            }
-            let next: [u8; 32] = b64(&k.next, "next epoch key")?
-                .try_into()
-                .map_err(|_| ApiError::bad("next epoch key hash is not 32 bytes"))?;
+            let keys = match &req.epoch_key {
+                None => None,
+                Some(k) => {
+                    let key = b64(&k.key, "epoch key")?;
+                    if key.len() != 32 {
+                        return Err(ApiError::bad("epoch key is not 32 bytes"));
+                    }
+                    let next: [u8; 32] = b64(&k.next, "next epoch key")?
+                        .try_into()
+                        .map_err(|_| ApiError::bad("next epoch key hash is not 32 bytes"))?;
+                    Some((key, next))
+                }
+            };
             Some(CommitClaim {
                 group,
                 epoch,
                 hash,
-                key,
-                next,
+                keys,
             })
         }
     };

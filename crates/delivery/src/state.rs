@@ -53,11 +53,11 @@ pub struct CommitClaim {
     pub epoch: u64,
     /// SHA-256 of the commit.
     pub hash: [u8; 32],
-    /// The epoch's key: a secret every member at `epoch` can derive from MLS and nobody
-    /// else can. The server holds only its hash (from the commit before).
-    pub key: Vec<u8>,
-    /// SHA-256 of the next epoch's key, which this commit's members will know.
-    pub next: [u8; 32],
+    /// The epoch's key (a secret every member at `epoch` can derive from MLS and nobody
+    /// else can; the server holds only its hash, from the commit before), and the
+    /// SHA-256 of the next epoch's key, which this commit's members will know. Needed
+    /// to claim an epoch, not to resend the commit that already won it.
+    pub keys: Option<(Vec<u8>, [u8; 32])>,
 }
 
 /// What happened to a sealed send.
@@ -274,8 +274,7 @@ impl Store {
             group,
             epoch,
             hash,
-            key,
-            next,
+            keys,
         }) = commit
         {
             let g = inner.epochs.entry(group.clone()).or_default();
@@ -291,6 +290,9 @@ impl Store {
                 None => {
                     // Only someone in the group at this epoch knows its key, so a
                     // former member can't claim the group's next change.
+                    let Some((key, next)) = keys else {
+                        return SealedOutcome::NotMember;
+                    };
                     match inner.keys.get(&group) {
                         Some(k) if k.epoch > epoch => return SealedOutcome::Conflict,
                         Some(k) if k.epoch < epoch => return SealedOutcome::NotMember,
@@ -635,8 +637,10 @@ mod tests {
             group: b"g".to_vec(),
             epoch,
             hash: [hash; 32],
-            key: epoch.to_be_bytes().to_vec(),
-            next: Sha256::digest(epoch.saturating_add(1).to_be_bytes()).into(),
+            keys: Some((
+                epoch.to_be_bytes().to_vec(),
+                Sha256::digest(epoch.saturating_add(1).to_be_bytes()).into(),
+            )),
         })
     }
 
@@ -731,7 +735,7 @@ mod tests {
         ));
         // A former member knows epoch 3's key but not epoch 4's.
         let mut stale = claim(2, 4).unwrap();
-        stale.key = 3u64.to_be_bytes().to_vec();
+        stale.keys.as_mut().unwrap().0 = 3u64.to_be_bytes().to_vec();
         assert_eq!(
             s.deliver_sealed(Some(stale), vec![item("a", 1, b"bogus")], 10),
             SealedOutcome::NotMember
@@ -741,9 +745,23 @@ mod tests {
             s.deliver_sealed(claim(2, 9), vec![item("a", 1, b"ahead")], 10),
             SealedOutcome::NotMember
         );
-        // Neither claimed anything: a member's commit for epoch 4 still goes through.
+        // A commit without the key claims nothing either.
+        let mut keyless = claim(2, 4).unwrap();
+        keyless.keys = None;
+        assert_eq!(
+            s.deliver_sealed(Some(keyless), vec![item("a", 1, b"keyless")], 10),
+            SealedOutcome::NotMember
+        );
+        // None claimed anything: a member's commit for epoch 4 still goes through, and
+        // can be resent without its key (to members it missed the first time).
         assert!(matches!(
             s.deliver_sealed(claim(3, 4), vec![item("a", 1, b"c2")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        let mut resend = claim(3, 4).unwrap();
+        resend.keys = None;
+        assert!(matches!(
+            s.deliver_sealed(Some(resend), vec![item("a", 1, b"c2")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
         assert_eq!(s.peek("a", 10, usize::MAX).len(), 2);
