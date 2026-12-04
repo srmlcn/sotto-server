@@ -475,14 +475,15 @@ async fn sealed_sends_need_no_session_but_the_recipients_token() {
     let (status, _) = call(
         &app,
         "PUT",
-        "/v1/mailbox/tokens",
+        "/v1/mailbox/token",
         Some(&tb),
-        Some(json!({"add": [{"verifier": STANDARD.encode(verifier), "group": STANDARD.encode(b"g")}]})),
+        Some(json!({"verifier": STANDARD.encode(verifier)})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let send = |token: [u8; 32], payload: Vec<u8>| {
+    // Stand-in epoch keys: epoch n's is [n; 32].
+    let send_keyed = |token: [u8; 32], payload: Vec<u8>, epoch: u8| {
         let app = app.clone();
         let bob_id = bob_id.clone();
         async move {
@@ -495,10 +496,18 @@ async fn sealed_sends_need_no_session_but_the_recipients_token() {
                     "to": bob_id,
                     "token": STANDARD.encode(token),
                     "payload": STANDARD.encode(payload),
-                }]})),
+                }],
+                "epochKey": {
+                    "key": STANDARD.encode([epoch; 32]),
+                    "next": STANDARD.encode(sha2::Sha256::digest([epoch + 1; 32])),
+                }})),
             )
             .await
         }
+    };
+    let send = |token: [u8; 32], payload: Vec<u8>| {
+        let epoch = payload.get(5 + 1 + 7).copied().unwrap_or(0);
+        send_keyed(token, payload, epoch)
     };
     // Wrong token: not queued.
     let (status, v) = send([8; 32], private_message(b"g", 1, 1, 0)).await;
@@ -511,9 +520,6 @@ async fn sealed_sends_need_no_session_but_the_recipients_token() {
     // Right token, no session: queued.
     let (_, v) = send(token, private_message(b"g", 1, 1, 0)).await;
     assert_eq!(v["accepted"], 1);
-    // The token is for group "g": it doesn't carry anything from another group.
-    let (_, v) = send(token, private_message(b"h", 1, 3, 0)).await;
-    assert_eq!(v["accepted"], 0);
     // Two commits for epoch 1: the first wins, the second is told to catch up.
     let (status, _) = send(token, private_message(b"g", 1, 3, 1)).await;
     assert_eq!(status, StatusCode::OK);
@@ -527,6 +533,10 @@ async fn sealed_sends_need_no_session_but_the_recipients_token() {
     // Resending the winner after a lost answer doesn't queue it twice.
     let (status, v) = send(token, private_message(b"g", 2, 3, 4)).await;
     assert_eq!((status, v["accepted"].clone()), (StatusCode::OK, json!(1)));
+    // Someone who left at epoch 3 still has a token and epoch 2's key, not epoch 3's:
+    // they can't claim the group's next change.
+    let (status, v) = send_keyed(token, private_message(b"g", 3, 3, 5), 2).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
     let (_, got) = call(&app, "GET", "/v1/mailbox", Some(&tb), None).await;
     assert_eq!(got["messages"].as_array().unwrap().len(), 3);
     let stats = svc.store.stats();

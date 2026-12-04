@@ -20,6 +20,10 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// caught up anyway.
 const EPOCHS_KEPT: usize = 256;
 
+/// How long a group's epoch key is kept after its last commit. A group quiet for longer
+/// starts over: its next commit sets a new one.
+const EPOCH_KEY_TTL_MS: u64 = 400 * DAY_MS;
+
 /// How many payloads the server accepted on each path. A friend request is the only
 /// send that comes from a signed-in device; everything else arrives sealed, with
 /// nothing that says who sent it. Tests read these to check that group traffic never
@@ -38,13 +42,23 @@ pub struct SealedItem {
     pub to: String,
     /// SHA-256 of the recipient's delivery token, as presented by the sender.
     pub token_hash: [u8; 32],
-    /// The group the payload is in, from its clear header; `None` for a Welcome.
-    pub group: Option<Vec<u8>>,
     pub payload: Vec<u8>,
 }
 
-/// (token, group) pairs a device keeps at once: about one per conversation it's in.
-pub const MAX_TOKENS: usize = 4096;
+/// A commit in a sealed send: which group and epoch it claims, and its proof that the
+/// sender is in the group at that epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitClaim {
+    pub group: Vec<u8>,
+    pub epoch: u64,
+    /// SHA-256 of the commit.
+    pub hash: [u8; 32],
+    /// The epoch's key: a secret every member at `epoch` can derive from MLS and nobody
+    /// else can. The server holds only its hash (from the commit before).
+    pub key: Vec<u8>,
+    /// SHA-256 of the next epoch's key, which this commit's members will know.
+    pub next: [u8; 32],
+}
 
 /// What happened to a sealed send.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +71,9 @@ pub enum SealedOutcome {
     },
     /// Another commit for this group's epoch got here first. Nothing was queued.
     Conflict,
+    /// The commit didn't prove its sender is in the group now (a wrong epoch key, or
+    /// an epoch the group hasn't reached). Nothing was queued.
+    NotMember,
 }
 
 /// Why a friend request was refused.
@@ -87,6 +104,13 @@ struct GroupEpochs {
     committed: BTreeMap<u64, Winner>,
     /// Every epoch up to and including this one is settled, even if forgotten.
     settled_through: Option<u64>,
+    last_ms: u64,
+}
+
+#[derive(Debug)]
+struct EpochKey {
+    epoch: u64,
+    verifier: [u8; 32],
     last_ms: u64,
 }
 
@@ -129,13 +153,14 @@ struct Inner {
     /// claimable twice.
     seen_key_packages: HashSet<[u8; 32]>,
     next_id: u64,
-    /// device ID -> SHA-256 of each of its delivery tokens -> the groups (conversations)
-    /// that token is for. A sealed message in a group reaches the device only with a
-    /// token for that group, so a token someone kept after leaving one conversation
-    /// opens only what it was shared in, and the device can take it back there.
-    verifiers: HashMap<String, HashMap<[u8; 32], HashSet<Vec<u8>>>>,
+    /// device ID -> SHA-256 of its delivery token. Holding the token is what lets a
+    /// sealed sender reach that mailbox.
+    verifiers: HashMap<String, [u8; 32]>,
     /// group ID -> the commits accepted for it, by epoch.
     epochs: HashMap<Vec<u8>, GroupEpochs>,
+    /// group ID -> the epoch it's at and the hash of that epoch's key: only someone who
+    /// is in the group now can commit to it. Kept longer than `epochs`.
+    keys: HashMap<Vec<u8>, EpochKey>,
     /// device ID -> when it sent friend requests, oldest first.
     requests_sent: HashMap<String, VecDeque<u64>>,
     /// account ID -> when friend requests reached it, oldest first.
@@ -221,63 +246,38 @@ impl Store {
         self.lock().stats
     }
 
-    /// Lets delivery tokens (their SHA-256) reach a device in groups (`add`), and stops
-    /// them (`remove`). Returns how many (token, group) pairs the device holds, or
-    /// `None` (nothing changed) if that would be more than [`MAX_TOKENS`].
-    pub fn set_verifiers(
-        &self,
-        device_id: &str,
-        add: Vec<([u8; 32], Vec<u8>)>,
-        remove: Vec<([u8; 32], Vec<u8>)>,
-    ) -> Option<usize> {
-        let mut inner = self.lock();
-        let mut v = inner.verifiers.get(device_id).cloned().unwrap_or_default();
-        for (hash, group) in remove {
-            if let Some(groups) = v.get_mut(&hash) {
-                groups.remove(&group);
-                if groups.is_empty() {
-                    v.remove(&hash);
-                }
-            }
-        }
-        for (hash, group) in add {
-            v.entry(hash).or_default().insert(group);
-        }
-        let n: usize = v.values().map(HashSet::len).sum();
-        if n > MAX_TOKENS {
-            return None;
-        }
-        inner.verifiers.insert(device_id.to_owned(), v);
-        Some(n)
+    /// Sets the SHA-256 of a device's delivery token, replacing any earlier one.
+    pub fn set_verifier(&self, device_id: &str, verifier: [u8; 32]) {
+        self.lock().verifiers.insert(device_id.to_owned(), verifier);
     }
 
-    /// Queues a sealed send. If it carries a commit (`commit` is its group and epoch),
-    /// the commit is accepted only if no other commit for that epoch was: all or
-    /// nothing, under one lock, so every member sees the same commit win. Resending the
-    /// commit that won is accepted again, so a sender whose answer got lost can retry.
+    /// Queues a sealed send. If it carries a commit, the commit is accepted only if it
+    /// proves its sender is in the group at its epoch (once the server knows the group)
+    /// and no other commit for that epoch was: all or nothing, under one lock, so every
+    /// member sees the same commit win. Resending the commit that won is accepted
+    /// again, so a sender whose answer got lost can retry.
     pub fn deliver_sealed(
         &self,
-        commit: Option<(Vec<u8>, u64, [u8; 32])>,
+        commit: Option<CommitClaim>,
         items: Vec<SealedItem>,
         max_queued: usize,
     ) -> SealedOutcome {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let now = now_ms();
-        // The token must be the device's, and for a group message, the one for that
-        // group. A Welcome (whose group is encrypted) may use any of the device's.
         let ok: Vec<bool> = items
             .iter()
-            .map(|i| {
-                inner
-                    .verifiers
-                    .get(&i.to)
-                    .and_then(|v| v.get(&i.token_hash))
-                    .is_some_and(|groups| i.group.as_ref().is_none_or(|g| groups.contains(g)))
-            })
+            .map(|i| inner.verifiers.get(&i.to) == Some(&i.token_hash))
             .collect();
         let mut winner = None;
-        if let Some((group, epoch, hash)) = commit {
+        if let Some(CommitClaim {
+            group,
+            epoch,
+            hash,
+            key,
+            next,
+        }) = commit
+        {
             let g = inner.epochs.entry(group.clone()).or_default();
             if g.settled_through.is_some_and(|e| epoch <= e) {
                 return SealedOutcome::Conflict;
@@ -289,6 +289,25 @@ impl Store {
                 // no valid token can't hold up the group.
                 None if !ok.contains(&true) => {}
                 None => {
+                    // Only someone in the group at this epoch knows its key, so a
+                    // former member can't claim the group's next change.
+                    match inner.keys.get(&group) {
+                        Some(k) if k.epoch > epoch => return SealedOutcome::Conflict,
+                        Some(k) if k.epoch < epoch => return SealedOutcome::NotMember,
+                        Some(k) if <[u8; 32]>::from(Sha256::digest(&key)) != k.verifier => {
+                            return SealedOutcome::NotMember
+                        }
+                        // The first commit the server sees for a group sets its key.
+                        _ => {}
+                    }
+                    inner.keys.insert(
+                        group.clone(),
+                        EpochKey {
+                            epoch: epoch.saturating_add(1),
+                            verifier: next,
+                            last_ms: now,
+                        },
+                    );
                     g.committed.insert(
                         epoch,
                         Winner {
@@ -509,6 +528,8 @@ impl Store {
             .mailboxes
             .retain(|_, m| !m.messages.is_empty() || Arc::strong_count(&m.notify) > 1);
         inner.epochs.retain(|_, g| g.last_ms > cutoff);
+        let key_cutoff = now_ms().saturating_sub(EPOCH_KEY_TTL_MS);
+        inner.keys.retain(|_, k| k.last_ms > key_cutoff);
         let day = now_ms().saturating_sub(DAY_MS);
         let inner = &mut *inner;
         for log in [&mut inner.requests_sent, &mut inner.requests_received] {
@@ -600,81 +621,30 @@ mod tests {
         assert_eq!(s.peek("dev", 2, usize::MAX).len(), 2);
     }
 
-    /// A message in group "g".
     fn item(to: &str, token: u8, payload: &[u8]) -> SealedItem {
         SealedItem {
             to: to.into(),
             token_hash: [token; 32],
-            group: Some(b"g".to_vec()),
             payload: payload.to_vec(),
         }
     }
 
-    /// Gives `device` token `t`, for group "g".
-    fn token(s: &Store, device: &str, t: u8) {
-        s.set_verifiers(device, vec![([t; 32], b"g".to_vec())], Vec::new())
-            .unwrap();
-    }
-
-    #[test]
-    fn a_token_opens_only_its_own_group() {
-        let s = Store::default();
-        s.set_verifiers(
-            "a",
-            vec![
-                ([1; 32], b"g".to_vec()),
-                ([2; 32], b"h".to_vec()),
-                ([3; 32], b"g".to_vec()),
-                ([3; 32], b"h".to_vec()),
-            ],
-            Vec::new(),
-        )
-        .unwrap();
-        let send = |t: u8, group: Option<&[u8]>| {
-            s.deliver_sealed(
-                None,
-                vec![SealedItem {
-                    to: "a".into(),
-                    token_hash: [t; 32],
-                    group: group.map(<[u8]>::to_vec),
-                    payload: b"x".to_vec(),
-                }],
-                10,
-            )
-        };
-        let reached = |o: SealedOutcome| matches!(o, SealedOutcome::Delivered { accepted: 1, .. });
-        assert!(reached(send(1, Some(b"g"))));
-        // The token for "h" doesn't reach "a" with a message in "g".
-        assert!(!reached(send(2, Some(b"g"))));
-        // A Welcome (group unknown) may use any of the device's tokens.
-        assert!(reached(send(2, None)));
-        // One token may serve several groups; taken back from one, it still opens the other.
-        assert!(reached(send(3, Some(b"g"))));
-        s.set_verifiers("a", Vec::new(), vec![([3; 32], b"g".to_vec())])
-            .unwrap();
-        assert!(!reached(send(3, Some(b"g"))));
-        assert!(reached(send(3, Some(b"h"))));
-        // Taken back from its only group, a token opens nothing.
-        s.set_verifiers("a", Vec::new(), vec![([1; 32], b"g".to_vec())])
-            .unwrap();
-        assert!(!reached(send(1, Some(b"g"))));
-        assert!(!reached(send(1, None)));
-        // A device can't hold more than MAX_TOKENS.
-        let many: Vec<_> = (0..MAX_TOKENS as u32)
-            .map(|i| {
-                let mut h = [0u8; 32];
-                h[..4].copy_from_slice(&i.to_be_bytes());
-                (h, b"g".to_vec())
-            })
-            .collect();
-        assert_eq!(s.set_verifiers("a", many, Vec::new()), None);
+    /// A commit for group "g" at `epoch` whose epoch key is the epoch's bytes.
+    fn claim(hash: u8, epoch: u64) -> Option<CommitClaim> {
+        Some(CommitClaim {
+            group: b"g".to_vec(),
+            epoch,
+            hash: [hash; 32],
+            key: epoch.to_be_bytes().to_vec(),
+            next: Sha256::digest(epoch.saturating_add(1).to_be_bytes()).into(),
+        })
     }
 
     #[test]
     fn sealed_sends_need_the_mailbox_token() {
         let s = Store::default();
-        token(&s, "a", 1);
-        token(&s, "b", 2);
+        s.set_verifier("a", [1; 32]);
+        s.set_verifier("b", [2; 32]);
         let out = s.deliver_sealed(
             None,
             vec![item("a", 1, b"x"), item("b", 9, b"x"), item("c", 0, b"x")],
@@ -710,8 +680,8 @@ mod tests {
     #[test]
     fn the_first_commit_for_an_epoch_wins() {
         let s = Store::default();
-        token(&s, "a", 1);
-        let c = |hash: u8, epoch| Some((b"g".to_vec(), epoch, [hash; 32]));
+        s.set_verifier("a", [1; 32]);
+        let c = claim;
         assert!(matches!(
             s.deliver_sealed(c(1, 4), vec![item("a", 1, b"c1")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
@@ -735,8 +705,8 @@ mod tests {
     #[test]
     fn a_commit_nobody_can_receive_claims_nothing() {
         let s = Store::default();
-        token(&s, "a", 1);
-        let c = |hash: u8| Some((b"g".to_vec(), 7, [hash; 32]));
+        s.set_verifier("a", [1; 32]);
+        let c = |hash: u8| claim(hash, 7);
         assert_eq!(
             s.deliver_sealed(c(9), vec![item("a", 2, b"forged")], 10),
             SealedOutcome::Delivered {
@@ -751,12 +721,41 @@ mod tests {
     }
 
     #[test]
+    fn only_someone_in_the_group_now_can_commit() {
+        let s = Store::default();
+        s.set_verifier("a", [1; 32]);
+        // The first commit sets the key for epoch 4.
+        assert!(matches!(
+            s.deliver_sealed(claim(1, 3), vec![item("a", 1, b"c1")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        // A former member knows epoch 3's key but not epoch 4's.
+        let mut stale = claim(2, 4).unwrap();
+        stale.key = 3u64.to_be_bytes().to_vec();
+        assert_eq!(
+            s.deliver_sealed(Some(stale), vec![item("a", 1, b"bogus")], 10),
+            SealedOutcome::NotMember
+        );
+        // Nor can anyone skip ahead to an epoch the group hasn't reached.
+        assert_eq!(
+            s.deliver_sealed(claim(2, 9), vec![item("a", 1, b"ahead")], 10),
+            SealedOutcome::NotMember
+        );
+        // Neither claimed anything: a member's commit for epoch 4 still goes through.
+        assert!(matches!(
+            s.deliver_sealed(claim(3, 4), vec![item("a", 1, b"c2")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        assert_eq!(s.peek("a", 10, usize::MAX).len(), 2);
+    }
+
+    #[test]
     fn forgotten_epochs_stay_settled() {
         let s = Store::default();
-        token(&s, "a", 1);
+        s.set_verifier("a", [1; 32]);
         for epoch in 0..=EPOCHS_KEPT as u64 {
             let out = s.deliver_sealed(
-                Some((b"g".to_vec(), epoch, [1; 32])),
+                claim(1, epoch),
                 vec![item("a", 1, &epoch.to_be_bytes())],
                 usize::MAX,
             );
@@ -764,11 +763,7 @@ mod tests {
         }
         // Epoch 0's commit is no longer remembered, but another one is still refused.
         assert_eq!(
-            s.deliver_sealed(
-                Some((b"g".to_vec(), 0, [2; 32])),
-                vec![item("a", 1, b"late")],
-                usize::MAX
-            ),
+            s.deliver_sealed(claim(2, 0), vec![item("a", 1, b"late")], usize::MAX),
             SealedOutcome::Conflict
         );
     }

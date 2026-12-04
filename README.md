@@ -14,13 +14,8 @@ They never get a key.
   entries hold the payload, its size and arrival time. There is no sender field.
 - **Sealed sender.** Everything sent to a conversation arrives on `POST /v1/sealed`
   with **no session**: each payload carries its recipient's *delivery token* instead.
-  A device registers only each token's SHA-256 (`PUT /v1/mailbox/tokens`) and shares the
-  token itself inside MLS. Tokens belong to one conversation: the device registers each
-  token for the MLS group it was shared in, and the server accepts a group message only
-  with a token registered for that group (a Welcome, which the server can't tie to a
-  group, may use any of the device's tokens). When someone leaves a group, the members
-  who stay switch to new tokens for it, so the leaver's copies stop working. So the
-  server learns which
+  A device registers only the token's SHA-256 (`PUT /v1/mailbox/token`) and shares the
+  token itself inside MLS, with friends and group members. So the server learns which
   mailbox a message goes to, never who sent it. Clients use a separate QUIC connection
   for sealed sends that never signs in. A full mailbox (10,000 messages) takes no more
   until its device catches up.
@@ -36,13 +31,19 @@ They never get a key.
   the clear header every MLS `PrivateMessage` carries (group ID, epoch, content type),
   accepts the first commit it sees for each group and epoch, and answers `409` to any
   other, which queues nothing: that member processes the winner and tries again. A
+  commit must also carry the group's *epoch key*: a secret derived from the MLS epoch
+  it commits to, which only that epoch's members know. The server holds just its hash,
+  learned from the commit before (the first commit it sees for a group sets it), and
+  answers `403` without the right one. So someone who has left can't claim the group's
+  next change, even though they still hold the others' delivery tokens. A
   commit claims its epoch only if it reaches at least one mailbox (a right token), and
   epochs stay settled after the server forgets their commit (it keeps the last 256).
   Resending the winning commit is safe: mailboxes that already have it don't get it
   twice. A
   commit travels with the Welcome for anyone it adds, queued at the same moment, so
   nobody can message the newcomer before they've joined. Only `PrivateMessage` and
-  `Welcome` are accepted sealed.
+  `Welcome` are accepted sealed. Epoch keys are kept 400 days after a group's last
+  change (in memory, like everything else for now).
 - **Key-package directory.** Each device publishes one-time MLS key packages with its
   device certificate. The server checks the certificate's signature so nobody can fill
   someone else's directory. Clients still verify every package themselves.
@@ -79,8 +80,8 @@ What the server still learns, by design for now: who sends friend requests to wh
 (that's the price of rate-limiting them), the IP address a sealed send comes from,
 which mailboxes share a group (its ID is in the clear header), and message sizes
 (padded to 64 bytes). A member who leaves a group still holds the others' delivery
-tokens; tokens can't be rotated yet, so a former member who knows the group ID could
-still post a bogus commit that claims the group's next epoch and stalls changes to it.
+tokens, so they could still fill those mailboxes with junk (which the members drop
+unread); they can no longer change or stall the group.
 
 ![The debug view: queued ciphertext per device, no senders](docs/debug-view.png)
 
@@ -156,8 +157,8 @@ as clients print them. Everything except `/health`, `/v1/auth/*`, `/v1/sealed` a
 | `PUT /v1/key-packages` | `{certificate, keyPackages[]}` → `{count}`. Certificate must be for the signed-in device. |
 | `GET /v1/key-packages/count` | → `{count}` waiting for this device |
 | `POST /v1/key-packages/claim` | `{account}` → `{keyPackages: [{deviceId, keyPackage}]}`, one per device, each used once |
-| `PUT /v1/mailbox/tokens` | `{add: [{verifier, group}], remove: [{verifier, group}]}` → `{accepted}` (tokens now held): SHA-256 of a delivery token and the MLS group ID it opens. A token may open several groups; it is forgotten once it opens none. At most 4,096 (token, group) pairs per device. |
-| `POST /v1/sealed` | **No session.** `{messages: [{to, token, payload}]}` → `{accepted, rejected[]}` (mailboxes whose token didn't match, or that are full). Payloads must be MLS `PrivateMessage` or `Welcome`. A send with a commit holds only that commit (to the other members) and its Welcome; `409` if another commit for that group and epoch came first. |
+| `PUT /v1/mailbox/token` | `{verifier}` → `{accepted}`: SHA-256 of this device's delivery token |
+| `POST /v1/sealed` | **No session.** `{messages: [{to, token, payload}], epochKey?: {key, next}}` → `{accepted, rejected[]}` (mailboxes whose token didn't match, or that are full). Payloads must be MLS `PrivateMessage` or `Welcome`. A send with a commit holds only that commit (to the other members) and its Welcome, and needs `epochKey` (the commit's epoch key and the SHA-256 of the next one); `409` if another commit for that group and epoch came first, `403` if the epoch key is wrong. |
 | `POST /v1/requests` | A friend request: `{messages: [{to, payload}]}` (one account's devices, at most 20 payloads; only a Welcome and non-commit messages in a direct message) → `{accepted}`. `400` otherwise; `429` past the daily limits or when a mailbox is full. |
 | `GET /v1/mailbox?wait=N` | → `{messages: [{id, payload, receivedAtMs}]}`; waits up to N s (max 30) when empty |
 | `POST /v1/mailbox/ack` | `{ids[]}` → `{accepted}`; deletes them |

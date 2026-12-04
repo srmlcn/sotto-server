@@ -12,7 +12,9 @@ use base64::Engine;
 
 use sha2::{Digest, Sha256};
 
-use crate::state::{RequestLimits, RequestRefused, SealedItem, SealedOutcome, Session};
+use crate::state::{
+    CommitClaim, RequestLimits, RequestRefused, SealedItem, SealedOutcome, Session,
+};
 use crate::{auth, mls_header, Service};
 
 /// Request and response bodies. Clients mirror these in `sotto-core`.
@@ -118,24 +120,12 @@ pub mod wire {
         pub accepted: usize,
     }
 
-    /// Changes the device's delivery tokens: each verifier is the SHA-256 of a random
-    /// token the device shares only inside end-to-end encrypted conversations (MLS
-    /// groups), and lets that token reach it in one group.
+    /// Sets the device's delivery-token verifier: SHA-256 of a random token the device
+    /// shares only inside end-to-end encrypted messages.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    pub struct SetTokens {
-        #[serde(default)]
-        pub add: Vec<TokenFor>,
-        #[serde(default)]
-        pub remove: Vec<TokenFor>,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct TokenFor {
+    pub struct SetToken {
         pub verifier: String,
-        /// The MLS group ID (base64) the token is for.
-        pub group: String,
     }
 
     /// A payload for one mailbox, with that mailbox's delivery token instead of a
@@ -152,6 +142,20 @@ pub mod wire {
     #[serde(rename_all = "camelCase")]
     pub struct SealedSend {
         pub messages: Vec<SealedOutgoing>,
+        /// Required with a commit: proof the sender is in the group at the commit's
+        /// epoch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub epoch_key: Option<EpochKey>,
+    }
+
+    /// A group epoch's key (derived from MLS, known only to its members), and the
+    /// SHA-256 of the next epoch's, which the commit's own members will know. Both
+    /// base64.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct EpochKey {
+        pub key: String,
+        pub next: String,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,38 +356,18 @@ fn payload_of(svc: &Service, payload: &str) -> Result<Vec<u8>, ApiError> {
     Ok(payload)
 }
 
-/// A token's verifier and a group it may reach this device in.
-type TokenPair = ([u8; 32], Vec<u8>);
-
-/// Adds and drops this device's delivery-token verifiers. Answers how many it holds.
-pub async fn set_tokens(
+/// Sets this device's delivery-token verifier.
+pub async fn set_token(
     State(svc): State<Arc<Service>>,
     headers: HeaderMap,
-    Json(req): Json<wire::SetTokens>,
+    Json(req): Json<wire::SetToken>,
 ) -> ApiResult<wire::Accepted> {
     let s = authed(&svc, &headers)?;
-    let verifier = |v: &str| -> Result<[u8; 32], ApiError> {
-        b64(v, "verifier")?
-            .try_into()
-            .map_err(|_| ApiError::bad("verifier is not 32 bytes"))
-    };
-    let pairs = |list: &[wire::TokenFor]| -> Result<Vec<TokenPair>, ApiError> {
-        list.iter()
-            .map(|t| {
-                let group = b64(&t.group, "group")?;
-                if group.is_empty() || group.len() > 255 {
-                    return Err(ApiError::bad("group ID must be 1 to 255 bytes"));
-                }
-                Ok((verifier(&t.verifier)?, group))
-            })
-            .collect()
-    };
-    let (add, remove) = (pairs(&req.add)?, pairs(&req.remove)?);
-    let held = svc
-        .store
-        .set_verifiers(&s.device_id, add, remove)
-        .ok_or_else(|| ApiError::bad("too many delivery tokens for one device"))?;
-    Ok(Json(wire::Accepted { accepted: held }))
+    let verifier: [u8; 32] = b64(&req.verifier, "verifier")?
+        .try_into()
+        .map_err(|_| ApiError::bad("verifier is not 32 bytes"))?;
+    svc.store.set_verifier(&s.device_id, verifier);
+    Ok(Json(wire::Accepted { accepted: 1 }))
 }
 
 /// A friend request: the one send that needs a session, so it can be rate-limited per
@@ -452,9 +436,11 @@ pub async fn send_request(
 /// which only people the recipient shared it with (inside end-to-end encryption) have.
 ///
 /// If the payloads include a commit, they must all be that one commit (to every other
-/// member) or its Welcome (to the people it adds), and the first commit to reach the server for that group and epoch wins.
-/// A later one gets 409 and nothing is queued: its sender processes the winner and
-/// tries again.
+/// member) or its Welcome (to the people it adds), and the first commit to reach the
+/// server for that group and epoch wins. A later one gets 409 and nothing is queued:
+/// its sender processes the winner and tries again. A commit carries the epoch's key,
+/// which only members at that epoch can derive; without the right one it gets 403, so
+/// someone who has left can't claim the group's next change.
 pub async fn send_sealed(
     State(svc): State<Arc<Service>>,
     Json(req): Json<wire::SealedSend>,
@@ -469,7 +455,7 @@ pub async fn send_sealed(
         let to = device_id_of(&m.to)?;
         let token = b64(&m.token, "token")?;
         let payload = payload_of(&svc, &m.payload)?;
-        let in_group = match mls_header::parse(&payload) {
+        match mls_header::parse(&payload) {
             Some(mls_header::Kind::Group {
                 group,
                 epoch,
@@ -477,25 +463,20 @@ pub async fn send_sealed(
             }) => {
                 let hash: [u8; 32] = Sha256::digest(&payload).into();
                 match &commit {
-                    None => commit = Some((group.clone(), epoch, hash)),
+                    None => commit = Some((group, epoch, hash)),
                     Some(c) if c.2 == hash => {}
                     Some(_) => return Err(ApiError::bad("one commit per send")),
                 }
-                Some(group)
             }
             // The Welcome for people a commit adds travels with the commit, so it is
             // queued at the same moment: nobody can message them before they join.
-            Some(mls_header::Kind::Welcome) => None,
-            Some(mls_header::Kind::Group { group, .. }) => {
-                others = true;
-                Some(group)
-            }
+            Some(mls_header::Kind::Welcome) => {}
+            Some(mls_header::Kind::Group { .. }) => others = true,
             None => return Err(ApiError::bad("payload is not an MLS message Sotto sends")),
-        };
+        }
         items.push(SealedItem {
             to,
             token_hash: Sha256::digest(&token).into(),
-            group: in_group,
             payload,
         });
     }
@@ -504,9 +485,32 @@ pub async fn send_sealed(
             "a commit is sent on its own (with its Welcome)",
         ));
     }
+    let claim = match commit {
+        None => None,
+        Some((group, epoch, hash)) => {
+            let k = req
+                .epoch_key
+                .as_ref()
+                .ok_or_else(|| ApiError::bad("a commit needs its epoch key"))?;
+            let key = b64(&k.key, "epoch key")?;
+            if key.len() != 32 {
+                return Err(ApiError::bad("epoch key is not 32 bytes"));
+            }
+            let next: [u8; 32] = b64(&k.next, "next epoch key")?
+                .try_into()
+                .map_err(|_| ApiError::bad("next epoch key hash is not 32 bytes"))?;
+            Some(CommitClaim {
+                group,
+                epoch,
+                hash,
+                key,
+                next,
+            })
+        }
+    };
     match svc
         .store
-        .deliver_sealed(commit, items, svc.config.max_queued)
+        .deliver_sealed(claim, items, svc.config.max_queued)
     {
         SealedOutcome::Delivered { accepted, rejected } => {
             Ok(Json(wire::SealedAccepted { accepted, rejected }))
@@ -514,6 +518,10 @@ pub async fn send_sealed(
         SealedOutcome::Conflict => Err(ApiError(
             StatusCode::CONFLICT,
             "another change to this group came first".into(),
+        )),
+        SealedOutcome::NotMember => Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "only someone in the group now can change it".into(),
         )),
     }
 }
