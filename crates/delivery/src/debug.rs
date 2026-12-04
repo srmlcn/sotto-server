@@ -44,6 +44,15 @@ pub struct DebugDump {
     pub key_packages: Vec<DebugKeyPackages>,
     /// The key transparency log: public by design, shown in full.
     pub key_log: DebugKeyLog,
+    /// Payloads accepted from a signed-in sender (friend requests) and sealed ones.
+    pub sends: DebugSends,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugSends {
+    pub friend_requests: u64,
+    pub sealed: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,7 +87,12 @@ fn key_log(svc: &Service) -> DebugKeyLog {
 
 fn dump(svc: &Service) -> DebugDump {
     let snap = svc.store.snapshot();
+    let stats = svc.store.stats();
     DebugDump {
+        sends: DebugSends {
+            friend_requests: stats.requests,
+            sealed: stats.sealed,
+        },
         mailboxes: snap
             .mailboxes
             .into_iter()
@@ -152,8 +166,12 @@ pub async fn html(State(svc): State<Arc<Service>>) -> Html<String> {
         "<h1>Sotto delivery service: debug view</h1>\
          <p>Everything this server holds, exactly as stored. It has no keys for any of it. \
          Messages carry no sender field. Each is deleted when its device acknowledges it, \
-         or after {} days.</p><h2>Queued messages ({queued})</h2>",
-        svc.config.message_ttl.as_secs() / 86_400
+         or after {} days.</p>\
+         <p>Payloads accepted since start: {} sealed (no sender known), {} as friend requests \
+         (from a signed-in device).</p><h2>Queued messages ({queued})</h2>",
+        svc.config.message_ttl.as_secs() / 86_400,
+        svc.store.stats().sealed,
+        svc.store.stats().requests,
     );
     if queued == 0 {
         body.push_str("<p class=muted>Nothing queued. Messages disappear here as soon as the recipient's device fetches them; quit the recipient's app to watch them wait.</p>");

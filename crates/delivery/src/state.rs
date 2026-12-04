@@ -1,6 +1,7 @@
-//! In-memory state: challenges, sessions, mailboxes and the key-package directory.
+//! In-memory state: challenges, sessions, mailboxes, delivery-token verifiers, group
+//! epochs and the key-package directory.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,86 @@ use crate::now_ms;
 
 /// How long a challenge may be answered.
 const CHALLENGE_TTL: Duration = Duration::from_secs(60);
+
+/// Friend-request limits count over this window.
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Commits remembered per group. Members more than this many epochs behind can't be
+/// caught up anyway.
+const EPOCHS_KEPT: usize = 256;
+
+/// How many payloads the server accepted on each path. A friend request is the only
+/// send that comes from a signed-in device; everything else arrives sealed, with
+/// nothing that says who sent it. Tests read these to check that group traffic never
+/// took the signed-in path.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// Payloads sent as friend requests (sender signed in).
+    pub requests: u64,
+    /// Payloads sent sealed (sender unknown).
+    pub sealed: u64,
+}
+
+/// A sealed payload, checked and ready to queue.
+#[derive(Debug, Clone)]
+pub struct SealedItem {
+    pub to: String,
+    /// SHA-256 of the recipient's delivery token, as presented by the sender.
+    pub token_hash: [u8; 32],
+    pub payload: Vec<u8>,
+}
+
+/// What happened to a sealed send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SealedOutcome {
+    /// Queued for everyone except `rejected`: mailboxes whose token didn't match, that
+    /// have no token, or that are full.
+    Delivered {
+        accepted: usize,
+        rejected: Vec<String>,
+    },
+    /// Another commit for this group's epoch got here first. Nothing was queued.
+    Conflict,
+}
+
+/// Why a friend request was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestRefused {
+    /// This device has sent its daily share.
+    Sender,
+    /// The recipient has had its daily share.
+    Recipient,
+    /// A device that isn't in the directory, or devices of more than one account: a
+    /// request reaches one person.
+    NotOnePerson,
+    /// A recipient's mailbox is full.
+    Full,
+}
+
+/// Limits for friend requests.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestLimits {
+    pub per_sender: usize,
+    pub per_recipient: usize,
+    pub max_queued: usize,
+}
+
+#[derive(Debug, Default)]
+struct GroupEpochs {
+    /// Epoch -> the commit that moved the group past it.
+    committed: BTreeMap<u64, Winner>,
+    /// Every epoch up to and including this one is settled, even if forgotten.
+    settled_through: Option<u64>,
+    last_ms: u64,
+}
+
+#[derive(Debug)]
+struct Winner {
+    hash: [u8; 32],
+    /// (device, SHA-256 of payload) already queued for this commit, so resending it
+    /// after a lost answer doesn't deliver twice.
+    queued: HashSet<(String, [u8; 32])>,
+}
 
 /// One queued ciphertext. Deliberately has no sender field.
 #[derive(Debug, Clone)]
@@ -43,6 +124,16 @@ struct Inner {
     /// claimable twice.
     seen_key_packages: HashSet<[u8; 32]>,
     next_id: u64,
+    /// device ID -> SHA-256 of its delivery token. Holding the token is what lets a
+    /// sealed sender reach that mailbox.
+    verifiers: HashMap<String, [u8; 32]>,
+    /// group ID -> the commits accepted for it, by epoch.
+    epochs: HashMap<Vec<u8>, GroupEpochs>,
+    /// device ID -> when it sent friend requests, oldest first.
+    requests_sent: HashMap<String, VecDeque<u64>>,
+    /// account ID -> when friend requests reached it, oldest first.
+    requests_received: HashMap<String, VecDeque<u64>>,
+    stats: Stats,
 }
 
 /// All server state. Cheap operations under one lock; nothing here does I/O.
@@ -56,6 +147,20 @@ pub struct Store {
 pub struct Snapshot {
     pub mailboxes: Vec<(String, Vec<Queued>)>,
     pub key_packages: Vec<(String, String, Vec<Vec<u8>>)>,
+}
+
+impl Inner {
+    fn enqueue(&mut self, device_id: &str, payload: Vec<u8>) {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mailbox = self.mailboxes.entry(device_id.to_owned()).or_default();
+        mailbox.messages.push_back(Queued {
+            id,
+            payload,
+            received_at_ms: now_ms(),
+        });
+        mailbox.notify.notify_waiters();
+    }
 }
 
 impl Store {
@@ -102,16 +207,160 @@ impl Store {
 
     /// Queues `payload` for `device_id` and wakes any fetch waiting on that mailbox.
     pub fn enqueue(&self, device_id: &str, payload: Vec<u8>) {
+        self.lock().enqueue(device_id, payload);
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.lock().stats
+    }
+
+    /// Sets the SHA-256 of a device's delivery token, replacing any earlier one.
+    pub fn set_verifier(&self, device_id: &str, verifier: [u8; 32]) {
+        self.lock().verifiers.insert(device_id.to_owned(), verifier);
+    }
+
+    /// Queues a sealed send. If it carries a commit (`commit` is its group and epoch),
+    /// the commit is accepted only if no other commit for that epoch was: all or
+    /// nothing, under one lock, so every member sees the same commit win. Resending the
+    /// commit that won is accepted again, so a sender whose answer got lost can retry.
+    pub fn deliver_sealed(
+        &self,
+        commit: Option<(Vec<u8>, u64, [u8; 32])>,
+        items: Vec<SealedItem>,
+        max_queued: usize,
+    ) -> SealedOutcome {
         let mut inner = self.lock();
-        inner.next_id += 1;
-        let id = inner.next_id;
-        let mailbox = inner.mailboxes.entry(device_id.to_owned()).or_default();
-        mailbox.messages.push_back(Queued {
-            id,
-            payload,
-            received_at_ms: now_ms(),
-        });
-        mailbox.notify.notify_waiters();
+        let inner = &mut *inner;
+        let now = now_ms();
+        let ok: Vec<bool> = items
+            .iter()
+            .map(|i| inner.verifiers.get(&i.to) == Some(&i.token_hash))
+            .collect();
+        let mut winner = None;
+        if let Some((group, epoch, hash)) = commit {
+            let g = inner.epochs.entry(group.clone()).or_default();
+            if g.settled_through.is_some_and(|e| epoch <= e) {
+                return SealedOutcome::Conflict;
+            }
+            match g.committed.get(&epoch) {
+                Some(w) if w.hash != hash => return SealedOutcome::Conflict,
+                Some(_) => {}
+                // A commit only claims the epoch once it reaches someone: a send with
+                // no valid token can't hold up the group.
+                None if !ok.contains(&true) => {}
+                None => {
+                    g.committed.insert(
+                        epoch,
+                        Winner {
+                            hash,
+                            queued: HashSet::new(),
+                        },
+                    );
+                    while g.committed.len() > EPOCHS_KEPT {
+                        if let Some((e, _)) = g.committed.pop_first() {
+                            g.settled_through = Some(e);
+                        }
+                    }
+                }
+            }
+            g.last_ms = now;
+            winner = Some((group, epoch));
+        }
+        let mut accepted = 0;
+        let mut rejected = Vec::new();
+        for (item, token_ok) in items.into_iter().zip(ok) {
+            let full = inner
+                .mailboxes
+                .get(&item.to)
+                .is_some_and(|m| m.messages.len() >= max_queued);
+            if !token_ok || full {
+                if !rejected.contains(&item.to) {
+                    rejected.push(item.to);
+                }
+                continue;
+            }
+            if let Some(w) = winner
+                .as_ref()
+                .and_then(|(g, e)| inner.epochs.get_mut(g).and_then(|g| g.committed.get_mut(e)))
+            {
+                let key = (item.to.clone(), Sha256::digest(&item.payload).into());
+                if !w.queued.insert(key) {
+                    // Already queued by an earlier try of this same commit.
+                    accepted += 1;
+                    continue;
+                }
+            }
+            inner.enqueue(&item.to, item.payload);
+            inner.stats.sealed += 1;
+            accepted += 1;
+        }
+        SealedOutcome::Delivered { accepted, rejected }
+    }
+
+    /// The account a device belongs to, from the key-package directory (whose uploads
+    /// are checked against the device certificate).
+    fn account_of(inner: &Inner, device_id: &str) -> Option<String> {
+        inner
+            .key_packages
+            .iter()
+            .find(|(_, devices)| devices.contains_key(device_id))
+            .map(|(account, _)| account.clone())
+    }
+
+    /// Queues a friend request from `sender` if it reaches devices of exactly one
+    /// account, neither side has used up its daily share, and no mailbox is full. Each
+    /// call is one request, however many devices it reaches.
+    pub fn send_request(
+        &self,
+        sender: &str,
+        items: Vec<(String, Vec<u8>)>,
+        limits: RequestLimits,
+    ) -> Result<usize, RequestRefused> {
+        let mut inner = self.lock();
+        let cutoff = now_ms().saturating_sub(DAY_MS);
+        let recent = |log: Option<&VecDeque<u64>>| {
+            log.map_or(0, |l| l.iter().filter(|t| **t > cutoff).count())
+        };
+        let mut account = None;
+        for (to, _) in &items {
+            let a = Self::account_of(&inner, to).ok_or(RequestRefused::NotOnePerson)?;
+            if account.get_or_insert_with(|| a.clone()) != &a {
+                return Err(RequestRefused::NotOnePerson);
+            }
+        }
+        let account = account.ok_or(RequestRefused::NotOnePerson)?;
+        if recent(inner.requests_sent.get(sender)) >= limits.per_sender {
+            return Err(RequestRefused::Sender);
+        }
+        if recent(inner.requests_received.get(&account)) >= limits.per_recipient {
+            return Err(RequestRefused::Recipient);
+        }
+        let mut per_device: HashMap<&str, usize> = HashMap::new();
+        for (to, _) in &items {
+            *per_device.entry(to).or_default() += 1;
+        }
+        if per_device.iter().any(|(to, n)| {
+            inner.mailboxes.get(*to).map_or(0, |m| m.messages.len()) + n > limits.max_queued
+        }) {
+            return Err(RequestRefused::Full);
+        }
+        let now = now_ms();
+        inner
+            .requests_received
+            .entry(account)
+            .or_default()
+            .push_back(now);
+        inner
+            .requests_sent
+            .entry(sender.to_owned())
+            .or_default()
+            .push_back(now);
+        let n = items.len();
+        for (to, payload) in items {
+            inner.enqueue(&to, payload);
+        }
+        inner.stats.requests += n as u64;
+        Ok(n)
     }
 
     /// The oldest messages queued for a device, without removing them: at most `limit`
@@ -219,6 +468,17 @@ impl Store {
         inner
             .mailboxes
             .retain(|_, m| !m.messages.is_empty() || Arc::strong_count(&m.notify) > 1);
+        inner.epochs.retain(|_, g| g.last_ms > cutoff);
+        let day = now_ms().saturating_sub(DAY_MS);
+        let inner = &mut *inner;
+        for log in [&mut inner.requests_sent, &mut inner.requests_received] {
+            for l in log.values_mut() {
+                while l.front().is_some_and(|t| *t <= day) {
+                    l.pop_front();
+                }
+            }
+            log.retain(|_, l| !l.is_empty());
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -298,6 +558,171 @@ mod tests {
         assert_eq!(s.peek("dev", 10, 100).len(), 1);
         assert_eq!(s.peek("dev", 10, 900).len(), 2);
         assert_eq!(s.peek("dev", 2, usize::MAX).len(), 2);
+    }
+
+    fn item(to: &str, token: u8, payload: &[u8]) -> SealedItem {
+        SealedItem {
+            to: to.into(),
+            token_hash: [token; 32],
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn sealed_sends_need_the_mailbox_token() {
+        let s = Store::default();
+        s.set_verifier("a", [1; 32]);
+        s.set_verifier("b", [2; 32]);
+        let out = s.deliver_sealed(
+            None,
+            vec![item("a", 1, b"x"), item("b", 9, b"x"), item("c", 0, b"x")],
+            10,
+        );
+        assert_eq!(
+            out,
+            SealedOutcome::Delivered {
+                accepted: 1,
+                rejected: vec!["b".into(), "c".into()]
+            }
+        );
+        assert_eq!(s.peek("a", 10, usize::MAX).len(), 1);
+        assert!(s.peek("b", 10, usize::MAX).is_empty());
+        assert_eq!(
+            s.stats(),
+            Stats {
+                requests: 0,
+                sealed: 1
+            }
+        );
+        // A full mailbox takes no more.
+        let out = s.deliver_sealed(None, vec![item("a", 1, b"y")], 1);
+        assert_eq!(
+            out,
+            SealedOutcome::Delivered {
+                accepted: 0,
+                rejected: vec!["a".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn the_first_commit_for_an_epoch_wins() {
+        let s = Store::default();
+        s.set_verifier("a", [1; 32]);
+        let c = |hash: u8, epoch| Some((b"g".to_vec(), epoch, [hash; 32]));
+        assert!(matches!(
+            s.deliver_sealed(c(1, 4), vec![item("a", 1, b"c1")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        assert_eq!(
+            s.deliver_sealed(c(2, 4), vec![item("a", 1, b"c2")], 10),
+            SealedOutcome::Conflict
+        );
+        // The winner may be resent (and isn't queued twice); the next epoch is open.
+        assert!(matches!(
+            s.deliver_sealed(c(1, 4), vec![item("a", 1, b"c1")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        assert!(matches!(
+            s.deliver_sealed(c(2, 5), vec![item("a", 1, b"c2")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        assert_eq!(s.peek("a", 10, usize::MAX).len(), 2);
+    }
+
+    #[test]
+    fn a_commit_nobody_can_receive_claims_nothing() {
+        let s = Store::default();
+        s.set_verifier("a", [1; 32]);
+        let c = |hash: u8| Some((b"g".to_vec(), 7, [hash; 32]));
+        assert_eq!(
+            s.deliver_sealed(c(9), vec![item("a", 2, b"forged")], 10),
+            SealedOutcome::Delivered {
+                accepted: 0,
+                rejected: vec!["a".into()]
+            }
+        );
+        assert!(matches!(
+            s.deliver_sealed(c(1), vec![item("a", 1, b"real")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn forgotten_epochs_stay_settled() {
+        let s = Store::default();
+        s.set_verifier("a", [1; 32]);
+        for epoch in 0..=EPOCHS_KEPT as u64 {
+            let out = s.deliver_sealed(
+                Some((b"g".to_vec(), epoch, [1; 32])),
+                vec![item("a", 1, &epoch.to_be_bytes())],
+                usize::MAX,
+            );
+            assert!(matches!(out, SealedOutcome::Delivered { accepted: 1, .. }));
+        }
+        // Epoch 0's commit is no longer remembered, but another one is still refused.
+        assert_eq!(
+            s.deliver_sealed(
+                Some((b"g".to_vec(), 0, [2; 32])),
+                vec![item("a", 1, b"late")],
+                usize::MAX
+            ),
+            SealedOutcome::Conflict
+        );
+    }
+
+    #[test]
+    fn friend_requests_are_rate_limited() {
+        let s = Store::default();
+        for (account, device) in [("A", "a"), ("A", "a2"), ("B", "b"), ("C", "c")] {
+            s.add_key_packages(account, device, vec![device.as_bytes().to_vec()], 10);
+        }
+        let limits = RequestLimits {
+            per_sender: 2,
+            per_recipient: 1,
+            max_queued: 10,
+        };
+        let to = |ds: &[&str]| -> Vec<(String, Vec<u8>)> {
+            ds.iter()
+                .map(|d| ((*d).to_owned(), b"w".to_vec()))
+                .collect()
+        };
+        // One person per request, all of whose devices the directory knows.
+        assert_eq!(
+            s.send_request("me", to(&["a", "b"]), limits),
+            Err(RequestRefused::NotOnePerson)
+        );
+        assert_eq!(
+            s.send_request("me", to(&["x"]), limits),
+            Err(RequestRefused::NotOnePerson)
+        );
+        assert_eq!(s.send_request("me", to(&["a", "a2"]), limits), Ok(2));
+        // The recipient limit counts the account, whichever device.
+        assert_eq!(
+            s.send_request("me", to(&["a2"]), limits),
+            Err(RequestRefused::Recipient)
+        );
+        assert_eq!(s.send_request("me", to(&["b"]), limits), Ok(1));
+        assert_eq!(
+            s.send_request("me", to(&["c"]), limits),
+            Err(RequestRefused::Sender)
+        );
+        assert_eq!(
+            s.stats(),
+            Stats {
+                requests: 3,
+                sealed: 0
+            }
+        );
+        // A full mailbox takes no requests either.
+        let tight = RequestLimits {
+            max_queued: 1,
+            ..limits
+        };
+        assert_eq!(
+            s.send_request("other", to(&["c", "c"]), tight),
+            Err(RequestRefused::Full)
+        );
     }
 
     #[test]

@@ -4,14 +4,40 @@ Server side of Sotto, an end-to-end encrypted chat app whose promise is "we run 
 servers and we provably can't read anything." The servers route and hold ciphertext.
 They never get a key.
 
-## Status: milestone 4 (key transparency)
+## Status: milestone 5 (friends, groups, sealed sender, offline queue)
 
 `sotto-server` runs the **delivery service** (`crates/delivery`):
 
 - **Device mailboxes.** Clients post MLS ciphertext addressed to a device ID. It waits in
   that device's mailbox until the device fetches and acknowledges it (then it is
-  deleted), or for 30 days. Queued entries hold the payload, its size and arrival time.
-  There is no sender field; the sender is authenticated only to stop anonymous flooding.
+  deleted), or for 30 days, so a device that was offline catches up in order. Queued
+  entries hold the payload, its size and arrival time. There is no sender field.
+- **Sealed sender.** Everything sent to a conversation arrives on `POST /v1/sealed`
+  with **no session**: each payload carries its recipient's *delivery token* instead.
+  A device registers only the token's SHA-256 (`PUT /v1/mailbox/token`) and shares the
+  token itself inside MLS, with friends and group members. So the server learns which
+  mailbox a message goes to, never who sent it. Clients use a separate QUIC connection
+  for sealed sends that never signs in. A full mailbox (10,000 messages) takes no more
+  until its device catches up.
+- **Friend requests** are the one send that comes from a signed-in device
+  (`POST /v1/requests`), so they can be rate-limited: 20 a day per sending device,
+  50 a day per receiving account. A request is the new DM's MLS Welcome plus the
+  requester's delivery token; it carries no message text. It must reach the devices of
+  exactly one account (as the key-package directory knows them), and it may hold only a
+  Welcome and messages inside a direct message: never a commit or anything in a group,
+  so this path can't get around commit ordering. (Spencer's decision: only friends can
+  message each other.)
+- **Group commit ordering.** A group can move to its next epoch once. The server reads
+  the clear header every MLS `PrivateMessage` carries (group ID, epoch, content type),
+  accepts the first commit it sees for each group and epoch, and answers `409` to any
+  other, which queues nothing: that member processes the winner and tries again. A
+  commit claims its epoch only if it reaches at least one mailbox (a right token), and
+  epochs stay settled after the server forgets their commit (it keeps the last 256).
+  Resending the winning commit is safe: mailboxes that already have it don't get it
+  twice. A
+  commit travels with the Welcome for anyone it adds, queued at the same moment, so
+  nobody can message the newcomer before they've joined. Only `PrivateMessage` and
+  `Welcome` are accepted sealed.
 - **Key-package directory.** Each device publishes one-time MLS key packages with its
   device certificate. The server checks the certificate's signature so nobody can fill
   someone else's directory. Clients still verify every package themselves.
@@ -35,14 +61,21 @@ They never get a key.
   owner for 30 days.
 - **Debug view** (`--debug-view`, loopback only): `/debug` shows every queued ciphertext
   as a hex dump and `/debug.json` as raw data, so anyone can see there's nothing readable.
-  It also lists the key log's entries.
+  It also lists the key log's entries, and counts what came in sealed versus as a
+  friend request.
   It's plain HTTP (TCP, same port number) so a browser can open it.
 
-Not yet: persistent storage for mailboxes and key packages (they are in memory;
-clients re-publish key packages when they reconnect; the key log is the one thing
-written to disk), private lookups (the server sees which username or account is
-looked up), sealed-sender delivery tokens and rate limits (milestone 5), blobs, SFU
-and push.
+Not yet: persistent storage for mailboxes and key packages (they are in memory, so a
+restart empties mailboxes; clients re-publish key packages when they reconnect; the
+key log is the one thing written to disk), private lookups (the server sees which
+username or account is looked up), blobs, SFU and push.
+
+What the server still learns, by design for now: who sends friend requests to whom
+(that's the price of rate-limiting them), the IP address a sealed send comes from,
+which mailboxes share a group (its ID is in the clear header), and message sizes
+(padded to 64 bytes). A member who leaves a group still holds the others' delivery
+tokens; tokens can't be rotated yet, so a former member who knows the group ID could
+still post a bogus commit that claims the group's next epoch and stalls changes to it.
 
 ![The debug view: queued ciphertext per device, no senders](docs/debug-view.png)
 
@@ -68,7 +101,8 @@ client's point of view, a server that forgot its log is indistinguishable from o
 that is lying about it.
 
 Then start two copies of the desktop app with different data directories (see the
-[desktop README](https://github.com/srmlcn/sotto-desktop)) and message between them.
+[desktop README](https://github.com/srmlcn/sotto-desktop)), make them friends and
+message between them.
 
 ## Server trust
 
@@ -107,8 +141,8 @@ Over QUIC with ALPN `sotto/1`. Each request is one bidirectional stream: the cli
 writes `{method, path, token?, body?}` as JSON and finishes; the server answers
 `{status, body}` and finishes. The routes and status codes are HTTP's (the server runs
 each request through the same router). Binary fields are standard base64; keys and IDs are lowercase base32,
-as clients print them. Everything except `/health`, `/v1/auth/*` and `/debug*` needs
-`Authorization: Bearer <token>`.
+as clients print them. Everything except `/health`, `/v1/auth/*`, `/v1/sealed` and
+`/debug*` needs `Authorization: Bearer <token>`.
 
 | Route | Does |
 | --- | --- |
@@ -117,7 +151,9 @@ as clients print them. Everything except `/health`, `/v1/auth/*` and `/debug*` n
 | `PUT /v1/key-packages` | `{certificate, keyPackages[]}` → `{count}`. Certificate must be for the signed-in device. |
 | `GET /v1/key-packages/count` | → `{count}` waiting for this device |
 | `POST /v1/key-packages/claim` | `{account}` → `{keyPackages: [{deviceId, keyPackage}]}`, one per device, each used once |
-| `POST /v1/messages` | `{messages: [{to, payload}]}` → `{accepted}` |
+| `PUT /v1/mailbox/token` | `{verifier}` → `{accepted}`: SHA-256 of this device's delivery token |
+| `POST /v1/sealed` | **No session.** `{messages: [{to, token, payload}]}` → `{accepted, rejected[]}` (mailboxes whose token didn't match, or that are full). Payloads must be MLS `PrivateMessage` or `Welcome`. A send with a commit holds only that commit (to the other members) and its Welcome; `409` if another commit for that group and epoch came first. |
+| `POST /v1/requests` | A friend request: `{messages: [{to, payload}]}` (one account's devices, at most 20 payloads; only a Welcome and non-commit messages in a direct message) → `{accepted}`. `400` otherwise; `429` past the daily limits or when a mailbox is full. |
 | `GET /v1/mailbox?wait=N` | → `{messages: [{id, payload, receivedAtMs}]}`; waits up to N s (max 30) when empty |
 | `POST /v1/mailbox/ack` | `{ids[]}` → `{accepted}`; deletes them |
 | `GET /v1/kt/head?since=N` | → `{logKey, head, consistency[]}`: the signed tree head, with a consistency proof from size N |

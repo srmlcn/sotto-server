@@ -10,9 +10,10 @@ use axum::Json;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 
-use crate::auth;
-use crate::state::Session;
-use crate::Service;
+use sha2::{Digest, Sha256};
+
+use crate::state::{RequestLimits, RequestRefused, SealedItem, SealedOutcome, Session};
+use crate::{auth, mls_header, Service};
 
 /// Request and response bodies. Clients mirror these in `sotto-core`.
 pub mod wire {
@@ -115,6 +116,39 @@ pub mod wire {
     #[serde(rename_all = "camelCase")]
     pub struct Accepted {
         pub accepted: usize,
+    }
+
+    /// Sets the device's delivery-token verifier: SHA-256 of a random token the device
+    /// shares only inside end-to-end encrypted messages.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SetToken {
+        pub verifier: String,
+    }
+
+    /// A payload for one mailbox, with that mailbox's delivery token instead of a
+    /// session: the server learns where it goes, not who sent it.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SealedOutgoing {
+        pub to: String,
+        pub token: String,
+        pub payload: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SealedSend {
+        pub messages: Vec<SealedOutgoing>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SealedAccepted {
+        pub accepted: usize,
+        /// Mailboxes that weren't reached: wrong or missing token, or full.
+        #[serde(default)]
+        pub rejected: Vec<String>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,29 +325,160 @@ pub async fn claim_key_packages(
     Ok(Json(wire::ClaimedKeyPackages { key_packages }))
 }
 
-pub async fn send(
+fn device_id_of(to: &str) -> Result<String, ApiError> {
+    if auth::base32_decode(to).is_none_or(|b| b.len() != 10) {
+        return Err(ApiError::bad("`to` is not a device ID"));
+    }
+    Ok(to.trim().to_ascii_lowercase())
+}
+
+fn payload_of(svc: &Service, payload: &str) -> Result<Vec<u8>, ApiError> {
+    let payload = b64(payload, "payload")?;
+    if payload.is_empty() || payload.len() > svc.config.max_payload {
+        return Err(ApiError::bad("payload is empty or too large"));
+    }
+    Ok(payload)
+}
+
+/// Sets this device's delivery-token verifier.
+pub async fn set_token(
+    State(svc): State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(req): Json<wire::SetToken>,
+) -> ApiResult<wire::Accepted> {
+    let s = authed(&svc, &headers)?;
+    let verifier: [u8; 32] = b64(&req.verifier, "verifier")?
+        .try_into()
+        .map_err(|_| ApiError::bad("verifier is not 32 bytes"))?;
+    svc.store.set_verifier(&s.device_id, verifier);
+    Ok(Json(wire::Accepted { accepted: 1 }))
+}
+
+/// A friend request: the one send that needs a session, so it can be rate-limited per
+/// device. The sender is counted, not stored with the message.
+pub async fn send_request(
     State(svc): State<Arc<Service>>,
     headers: HeaderMap,
     Json(req): Json<wire::Send>,
 ) -> ApiResult<wire::Accepted> {
-    // Authenticated so the queue can't be flooded anonymously; the sender is not stored.
-    authed(&svc, &headers)?;
-    let mut decoded = Vec::with_capacity(req.messages.len());
+    let s = authed(&svc, &headers)?;
+    if req.messages.is_empty() || req.messages.len() > svc.config.max_request_payloads {
+        return Err(ApiError::bad(
+            "a friend request reaches one person's devices",
+        ));
+    }
+    let mut items = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
-        let payload = b64(&m.payload, "payload")?;
-        if payload.is_empty() || payload.len() > svc.config.max_payload {
-            return Err(ApiError::bad("payload is empty or too large"));
+        let payload = payload_of(&svc, &m.payload)?;
+        // A friend request is a DM's Welcome and messages inside that DM. Commits and
+        // anything in a group go sealed, where the server orders commits; letting them
+        // through here would get around that.
+        match mls_header::parse(&payload) {
+            Some(mls_header::Kind::Welcome) => {}
+            Some(mls_header::Kind::Group {
+                group,
+                commit: false,
+                ..
+            }) if !group.starts_with(mls_header::GROUP_ID_PREFIX) => {}
+            _ => {
+                return Err(ApiError::bad(
+                    "a friend request carries only a direct message's Welcome and messages",
+                ))
+            }
         }
-        if auth::base32_decode(&m.to).is_none_or(|b| b.len() != 10) {
-            return Err(ApiError::bad("`to` is not a device ID"));
-        }
-        decoded.push((m.to.trim().to_ascii_lowercase(), payload));
+        items.push((device_id_of(&m.to)?, payload));
     }
-    let accepted = decoded.len();
-    for (to, payload) in decoded {
-        svc.store.enqueue(&to, payload);
-    }
+    let limits = RequestLimits {
+        per_sender: svc.config.requests_per_day,
+        per_recipient: svc.config.requests_per_recipient_per_day,
+        max_queued: svc.config.max_queued,
+    };
+    let accepted = svc
+        .store
+        .send_request(&s.device_id, items, limits)
+        .map_err(|why| match why {
+            RequestRefused::Sender => ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many friend requests today; try again tomorrow".into(),
+            ),
+            RequestRefused::Recipient => ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "that person has had too many friend requests today; try again tomorrow".into(),
+            ),
+            RequestRefused::Full => ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "that person's mailbox is full; try again later".into(),
+            ),
+            RequestRefused::NotOnePerson => {
+                ApiError::bad("a friend request reaches the devices of one account")
+            }
+        })?;
     Ok(Json(wire::Accepted { accepted }))
+}
+
+/// A sealed send: no session. Each payload carries its recipient's delivery token,
+/// which only people the recipient shared it with (inside end-to-end encryption) have.
+///
+/// If the payloads include a commit, they must all be that one commit (to every other
+/// member) or its Welcome (to the people it adds), and the first commit to reach the server for that group and epoch wins.
+/// A later one gets 409 and nothing is queued: its sender processes the winner and
+/// tries again.
+pub async fn send_sealed(
+    State(svc): State<Arc<Service>>,
+    Json(req): Json<wire::SealedSend>,
+) -> ApiResult<wire::SealedAccepted> {
+    if req.messages.is_empty() || req.messages.len() > svc.config.max_sealed_payloads {
+        return Err(ApiError::bad("too many payloads in one send"));
+    }
+    let mut items = Vec::with_capacity(req.messages.len());
+    let mut commit: Option<(Vec<u8>, u64, [u8; 32])> = None;
+    let mut others = false;
+    for m in &req.messages {
+        let to = device_id_of(&m.to)?;
+        let token = b64(&m.token, "token")?;
+        let payload = payload_of(&svc, &m.payload)?;
+        match mls_header::parse(&payload) {
+            Some(mls_header::Kind::Group {
+                group,
+                epoch,
+                commit: true,
+            }) => {
+                let hash: [u8; 32] = Sha256::digest(&payload).into();
+                match &commit {
+                    None => commit = Some((group, epoch, hash)),
+                    Some(c) if c.2 == hash => {}
+                    Some(_) => return Err(ApiError::bad("one commit per send")),
+                }
+            }
+            // The Welcome for people a commit adds travels with the commit, so it is
+            // queued at the same moment: nobody can message them before they join.
+            Some(mls_header::Kind::Welcome) => {}
+            Some(mls_header::Kind::Group { .. }) => others = true,
+            None => return Err(ApiError::bad("payload is not an MLS message Sotto sends")),
+        }
+        items.push(SealedItem {
+            to,
+            token_hash: Sha256::digest(&token).into(),
+            payload,
+        });
+    }
+    if commit.is_some() && others {
+        return Err(ApiError::bad(
+            "a commit is sent on its own (with its Welcome)",
+        ));
+    }
+    match svc
+        .store
+        .deliver_sealed(commit, items, svc.config.max_queued)
+    {
+        SealedOutcome::Delivered { accepted, rejected } => {
+            Ok(Json(wire::SealedAccepted { accepted, rejected }))
+        }
+        SealedOutcome::Conflict => Err(ApiError(
+            StatusCode::CONFLICT,
+            "another change to this group came first".into(),
+        )),
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
