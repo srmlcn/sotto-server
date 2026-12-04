@@ -20,6 +20,10 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// caught up anyway.
 const EPOCHS_KEPT: usize = 256;
 
+/// How long a group's epoch key is kept after its last commit. A group quiet for longer
+/// starts over: its next commit sets a new one.
+const EPOCH_KEY_TTL_MS: u64 = 400 * DAY_MS;
+
 /// How many payloads the server accepted on each path. A friend request is the only
 /// send that comes from a signed-in device; everything else arrives sealed, with
 /// nothing that says who sent it. Tests read these to check that group traffic never
@@ -41,6 +45,21 @@ pub struct SealedItem {
     pub payload: Vec<u8>,
 }
 
+/// A commit in a sealed send: which group and epoch it claims, and its proof that the
+/// sender is in the group at that epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitClaim {
+    pub group: Vec<u8>,
+    pub epoch: u64,
+    /// SHA-256 of the commit.
+    pub hash: [u8; 32],
+    /// The epoch's key (a secret every member at `epoch` can derive from MLS and nobody
+    /// else can; the server holds only its hash, from the commit before), and the
+    /// SHA-256 of the next epoch's key, which this commit's members will know. Needed
+    /// to claim an epoch, not to resend the commit that already won it.
+    pub keys: Option<(Vec<u8>, [u8; 32])>,
+}
+
 /// What happened to a sealed send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SealedOutcome {
@@ -49,9 +68,16 @@ pub enum SealedOutcome {
     Delivered {
         accepted: usize,
         rejected: Vec<String>,
+        /// The send held a commit and it now holds its epoch (newly, or resent): at
+        /// least one member's mailbox has it. A device can be in `rejected` even then
+        /// (its Welcome didn't fit), so this is what says whether the change happened.
+        committed: bool,
     },
     /// Another commit for this group's epoch got here first. Nothing was queued.
     Conflict,
+    /// The commit didn't prove its sender is in the group now (a wrong epoch key, or
+    /// an epoch the group hasn't reached). Nothing was queued.
+    NotMember,
 }
 
 /// Why a friend request was refused.
@@ -84,6 +110,19 @@ struct GroupEpochs {
     settled_through: Option<u64>,
     last_ms: u64,
 }
+
+#[derive(Debug)]
+struct EpochKey {
+    epoch: u64,
+    verifier: [u8; 32],
+    last_ms: u64,
+    /// The last few winning commits (epoch, hash), so one can still be resent to
+    /// members it missed after `epochs` has forgotten the group.
+    recent: VecDeque<(u64, [u8; 32])>,
+}
+
+/// Winning commits kept with a group's epoch key.
+const RECENT_WINNERS: usize = 16;
 
 #[derive(Debug)]
 struct Winner {
@@ -129,6 +168,9 @@ struct Inner {
     verifiers: HashMap<String, [u8; 32]>,
     /// group ID -> the commits accepted for it, by epoch.
     epochs: HashMap<Vec<u8>, GroupEpochs>,
+    /// group ID -> the epoch it's at and the hash of that epoch's key: only someone who
+    /// is in the group now can commit to it. Kept longer than `epochs`.
+    keys: HashMap<Vec<u8>, EpochKey>,
     /// device ID -> when it sent friend requests, oldest first.
     requests_sent: HashMap<String, VecDeque<u64>>,
     /// account ID -> when friend requests reached it, oldest first.
@@ -219,25 +261,78 @@ impl Store {
         self.lock().verifiers.insert(device_id.to_owned(), verifier);
     }
 
-    /// Queues a sealed send. If it carries a commit (`commit` is its group and epoch),
-    /// the commit is accepted only if no other commit for that epoch was: all or
-    /// nothing, under one lock, so every member sees the same commit win. Resending the
-    /// commit that won is accepted again, so a sender whose answer got lost can retry.
+    /// Queues a sealed send. If it carries a commit, the commit is accepted only if it
+    /// proves its sender is in the group at its epoch (once the server knows the group)
+    /// and no other commit for that epoch was: all or nothing, under one lock, so every
+    /// member sees the same commit win. Resending the commit that won is accepted
+    /// again, so a sender whose answer got lost can retry.
     pub fn deliver_sealed(
         &self,
-        commit: Option<(Vec<u8>, u64, [u8; 32])>,
+        commit: Option<CommitClaim>,
         items: Vec<SealedItem>,
         max_queued: usize,
     ) -> SealedOutcome {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let now = now_ms();
+        // The commit goes into mailboxes before anything else in the send, so if it
+        // claims its epoch, it's in at least one of them.
+        let hash = commit.as_ref().map(|c| c.hash);
+        let is_commit = |i: &SealedItem| {
+            hash.is_some_and(|h| <[u8; 32]>::from(Sha256::digest(&i.payload)) == h)
+        };
+        let mut items = items;
+        items.sort_by_key(|i| !is_commit(i));
         let ok: Vec<bool> = items
             .iter()
-            .map(|i| inner.verifiers.get(&i.to) == Some(&i.token_hash))
+            .map(|i| {
+                inner.verifiers.get(&i.to) == Some(&i.token_hash)
+                    && inner
+                        .mailboxes
+                        .get(&i.to)
+                        .is_none_or(|m| m.messages.len() < max_queued)
+            })
             .collect();
         let mut winner = None;
-        if let Some((group, epoch, hash)) = commit {
+        // A commit claims its epoch only if the commit itself reaches someone. If it
+        // can't, nothing in the send is queued (not even its Welcome, for a change that
+        // won't happen).
+        // A resend of the commit that already won holds its epoch whatever happens to
+        // this send (its answer may have been lost after it filled the last mailbox).
+        let already_won = commit.as_ref().is_some_and(|c| {
+            inner
+                .epochs
+                .get(&c.group)
+                .and_then(|g| g.committed.get(&c.epoch))
+                .is_some_and(|w| w.hash == c.hash)
+                || inner
+                    .keys
+                    .get(&c.group)
+                    .is_some_and(|k| k.recent.contains(&(c.epoch, c.hash)))
+        });
+        let commit_reaches = commit.is_none()
+            || already_won
+            || items.iter().zip(&ok).any(|(i, ok)| *ok && is_commit(i));
+        if !commit_reaches {
+            let mut rejected: Vec<String> = Vec::new();
+            for i in items {
+                if !rejected.contains(&i.to) {
+                    rejected.push(i.to);
+                }
+            }
+            return SealedOutcome::Delivered {
+                accepted: 0,
+                rejected,
+                committed: false,
+            };
+        }
+        if let Some(CommitClaim {
+            group,
+            epoch,
+            hash,
+            keys,
+        }) = commit
+        {
             let g = inner.epochs.entry(group.clone()).or_default();
             if g.settled_through.is_some_and(|e| epoch <= e) {
                 return SealedOutcome::Conflict;
@@ -245,10 +340,55 @@ impl Store {
             match g.committed.get(&epoch) {
                 Some(w) if w.hash != hash => return SealedOutcome::Conflict,
                 Some(_) => {}
-                // A commit only claims the epoch once it reaches someone: a send with
-                // no valid token can't hold up the group.
-                None if !ok.contains(&true) => {}
+                // It reaches someone (checked above), so it claims the epoch.
+                // A winner from before the group went quiet, resent: it already
+                // holds its epoch.
+                None if inner
+                    .keys
+                    .get(&group)
+                    .is_some_and(|k| k.recent.contains(&(epoch, hash))) =>
+                {
+                    g.committed.insert(
+                        epoch,
+                        Winner {
+                            hash,
+                            queued: HashSet::new(),
+                        },
+                    );
+                }
                 None => {
+                    // Only someone in the group at this epoch knows its key, so a
+                    // former member can't claim the group's next change.
+                    let Some((key, next)) = keys else {
+                        return SealedOutcome::NotMember;
+                    };
+                    match inner.keys.get(&group) {
+                        Some(k) if k.epoch > epoch => return SealedOutcome::Conflict,
+                        Some(k) if k.epoch < epoch => return SealedOutcome::NotMember,
+                        Some(k) if <[u8; 32]>::from(Sha256::digest(&key)) != k.verifier => {
+                            return SealedOutcome::NotMember
+                        }
+                        // The first commit the server sees for a group sets its key.
+                        _ => {}
+                    }
+                    let mut recent = inner
+                        .keys
+                        .remove(&group)
+                        .map(|k| k.recent)
+                        .unwrap_or_default();
+                    recent.push_back((epoch, hash));
+                    while recent.len() > RECENT_WINNERS {
+                        recent.pop_front();
+                    }
+                    inner.keys.insert(
+                        group.clone(),
+                        EpochKey {
+                            epoch: epoch.saturating_add(1),
+                            verifier: next,
+                            last_ms: now,
+                            recent,
+                        },
+                    );
                     g.committed.insert(
                         epoch,
                         Winner {
@@ -294,7 +434,11 @@ impl Store {
             inner.stats.sealed += 1;
             accepted += 1;
         }
-        SealedOutcome::Delivered { accepted, rejected }
+        SealedOutcome::Delivered {
+            accepted,
+            rejected,
+            committed: winner.is_some(),
+        }
     }
 
     /// The account a device belongs to, from the key-package directory (whose uploads
@@ -469,6 +613,8 @@ impl Store {
             .mailboxes
             .retain(|_, m| !m.messages.is_empty() || Arc::strong_count(&m.notify) > 1);
         inner.epochs.retain(|_, g| g.last_ms > cutoff);
+        let key_cutoff = now_ms().saturating_sub(EPOCH_KEY_TTL_MS);
+        inner.keys.retain(|_, k| k.last_ms > key_cutoff);
         let day = now_ms().saturating_sub(DAY_MS);
         let inner = &mut *inner;
         for log in [&mut inner.requests_sent, &mut inner.requests_received] {
@@ -568,6 +714,20 @@ mod tests {
         }
     }
 
+    /// `payload` as a commit for group "g" at `epoch`, whose epoch key is the epoch's
+    /// bytes.
+    fn claim(payload: &[u8], epoch: u64) -> Option<CommitClaim> {
+        Some(CommitClaim {
+            group: b"g".to_vec(),
+            epoch,
+            hash: Sha256::digest(payload).into(),
+            keys: Some((
+                epoch.to_be_bytes().to_vec(),
+                Sha256::digest(epoch.saturating_add(1).to_be_bytes()).into(),
+            )),
+        })
+    }
+
     #[test]
     fn sealed_sends_need_the_mailbox_token() {
         let s = Store::default();
@@ -582,7 +742,8 @@ mod tests {
             out,
             SealedOutcome::Delivered {
                 accepted: 1,
-                rejected: vec!["b".into(), "c".into()]
+                rejected: vec!["b".into(), "c".into()],
+                committed: false
             }
         );
         assert_eq!(s.peek("a", 10, usize::MAX).len(), 1);
@@ -600,7 +761,8 @@ mod tests {
             out,
             SealedOutcome::Delivered {
                 accepted: 0,
-                rejected: vec!["a".into()]
+                rejected: vec!["a".into()],
+                committed: false
             }
         );
     }
@@ -609,22 +771,22 @@ mod tests {
     fn the_first_commit_for_an_epoch_wins() {
         let s = Store::default();
         s.set_verifier("a", [1; 32]);
-        let c = |hash: u8, epoch| Some((b"g".to_vec(), epoch, [hash; 32]));
+        let c = claim;
         assert!(matches!(
-            s.deliver_sealed(c(1, 4), vec![item("a", 1, b"c1")], 10),
+            s.deliver_sealed(c(b"c1", 4), vec![item("a", 1, b"c1")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
         assert_eq!(
-            s.deliver_sealed(c(2, 4), vec![item("a", 1, b"c2")], 10),
+            s.deliver_sealed(c(b"c2", 4), vec![item("a", 1, b"c2")], 10),
             SealedOutcome::Conflict
         );
         // The winner may be resent (and isn't queued twice); the next epoch is open.
         assert!(matches!(
-            s.deliver_sealed(c(1, 4), vec![item("a", 1, b"c1")], 10),
+            s.deliver_sealed(c(b"c1", 4), vec![item("a", 1, b"c1")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
         assert!(matches!(
-            s.deliver_sealed(c(2, 5), vec![item("a", 1, b"c2")], 10),
+            s.deliver_sealed(c(b"c2", 5), vec![item("a", 1, b"c2")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
         assert_eq!(s.peek("a", 10, usize::MAX).len(), 2);
@@ -634,18 +796,155 @@ mod tests {
     fn a_commit_nobody_can_receive_claims_nothing() {
         let s = Store::default();
         s.set_verifier("a", [1; 32]);
-        let c = |hash: u8| Some((b"g".to_vec(), 7, [hash; 32]));
+        let c = |payload: &[u8]| claim(payload, 7);
         assert_eq!(
-            s.deliver_sealed(c(9), vec![item("a", 2, b"forged")], 10),
+            s.deliver_sealed(c(b"forged"), vec![item("a", 2, b"forged")], 10),
             SealedOutcome::Delivered {
                 accepted: 0,
-                rejected: vec!["a".into()]
+                rejected: vec!["a".into()],
+                committed: false
             }
         );
+        // Nor does one whose Welcome gets through but whose commit doesn't: nothing is
+        // queued, so nobody joins a change that never happened.
+        s.set_verifier("new", [3; 32]);
+        assert_eq!(
+            s.deliver_sealed(
+                c(b"lost"),
+                vec![item("a", 2, b"lost"), item("new", 3, b"welcome")],
+                10
+            ),
+            SealedOutcome::Delivered {
+                accepted: 0,
+                rejected: vec!["a".into(), "new".into()],
+                committed: false
+            }
+        );
+        assert!(s.peek("new", 10, usize::MAX).is_empty());
         assert!(matches!(
-            s.deliver_sealed(c(1), vec![item("a", 1, b"real")], 10),
+            s.deliver_sealed(c(b"real"), vec![item("a", 1, b"real")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
+    }
+
+    #[test]
+    fn a_commit_that_only_reaches_full_mailboxes_claims_nothing() {
+        let s = Store::default();
+        s.set_verifier("a", [1; 32]);
+        s.enqueue("a", b"old".to_vec());
+        assert_eq!(
+            s.deliver_sealed(claim(b"c1", 1), vec![item("a", 1, b"c1")], 1),
+            SealedOutcome::Delivered {
+                accepted: 0,
+                rejected: vec!["a".into()],
+                committed: false
+            }
+        );
+        // The commit goes in before its Welcome, so a Welcome that doesn't fit leaves
+        // its device in `rejected` but the change still happened.
+        let out = s.deliver_sealed(
+            claim(b"c1", 1),
+            vec![item("a", 1, b"welcome"), item("a", 1, b"c1")],
+            2,
+        );
+        assert_eq!(
+            out,
+            SealedOutcome::Delivered {
+                accepted: 1,
+                rejected: vec!["a".into()],
+                committed: true
+            }
+        );
+        assert_eq!(s.peek("a", 10, usize::MAX)[1].payload, b"c1".to_vec());
+        // The answer got lost and the sender retries: the mailbox is full now, but the
+        // commit already holds its epoch, and the sender must hear that.
+        let out = s.deliver_sealed(
+            claim(b"c1", 1),
+            vec![item("a", 1, b"c1"), item("a", 1, b"welcome")],
+            2,
+        );
+        assert!(
+            matches!(
+                out,
+                SealedOutcome::Delivered {
+                    committed: true,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn only_someone_in_the_group_now_can_commit() {
+        let s = Store::default();
+        s.set_verifier("a", [1; 32]);
+        // The first commit sets the key for epoch 4.
+        assert!(matches!(
+            s.deliver_sealed(claim(b"c1", 3), vec![item("a", 1, b"c1")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        // A former member knows epoch 3's key but not epoch 4's.
+        let mut stale = claim(b"bogus", 4).unwrap();
+        stale.keys.as_mut().unwrap().0 = 3u64.to_be_bytes().to_vec();
+        assert_eq!(
+            s.deliver_sealed(Some(stale), vec![item("a", 1, b"bogus")], 10),
+            SealedOutcome::NotMember
+        );
+        // Nor can anyone skip ahead to an epoch the group hasn't reached.
+        assert_eq!(
+            s.deliver_sealed(claim(b"ahead", 9), vec![item("a", 1, b"ahead")], 10),
+            SealedOutcome::NotMember
+        );
+        // A commit without the key claims nothing either.
+        let mut keyless = claim(b"keyless", 4).unwrap();
+        keyless.keys = None;
+        assert_eq!(
+            s.deliver_sealed(Some(keyless), vec![item("a", 1, b"keyless")], 10),
+            SealedOutcome::NotMember
+        );
+        // None claimed anything: a member's commit for epoch 4 still goes through, and
+        // can be resent without its key (to members it missed the first time).
+        assert!(matches!(
+            s.deliver_sealed(claim(b"c2", 4), vec![item("a", 1, b"c2")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        let mut resend = claim(b"c2", 4).unwrap();
+        resend.keys = None;
+        assert!(matches!(
+            s.deliver_sealed(Some(resend), vec![item("a", 1, b"c2")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        assert_eq!(s.peek("a", 10, usize::MAX).len(), 2);
+    }
+
+    #[test]
+    fn a_winner_can_be_resent_after_the_group_goes_quiet() {
+        let s = Store::default();
+        s.set_verifier("a", [1; 32]);
+        assert!(matches!(
+            s.deliver_sealed(claim(b"c1", 3), vec![item("a", 1, b"c1")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        // 30 quiet days: the commit history goes, the epoch key stays.
+        s.lock().epochs.clear();
+        let mut resend = claim(b"c1", 3).unwrap();
+        resend.keys = None;
+        assert!(matches!(
+            s.deliver_sealed(Some(resend.clone()), vec![item("a", 1, b"c1")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        // Not queued twice once it's known again.
+        assert!(matches!(
+            s.deliver_sealed(Some(resend), vec![item("a", 1, b"c1")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        assert_eq!(s.peek("a", 10, usize::MAX).len(), 2);
+        // Another commit for that old epoch is still refused.
+        assert_eq!(
+            s.deliver_sealed(claim(b"other", 3), vec![item("a", 1, b"other")], 10),
+            SealedOutcome::Conflict
+        );
     }
 
     #[test]
@@ -654,7 +953,7 @@ mod tests {
         s.set_verifier("a", [1; 32]);
         for epoch in 0..=EPOCHS_KEPT as u64 {
             let out = s.deliver_sealed(
-                Some((b"g".to_vec(), epoch, [1; 32])),
+                claim(&epoch.to_be_bytes(), epoch),
                 vec![item("a", 1, &epoch.to_be_bytes())],
                 usize::MAX,
             );
@@ -662,11 +961,7 @@ mod tests {
         }
         // Epoch 0's commit is no longer remembered, but another one is still refused.
         assert_eq!(
-            s.deliver_sealed(
-                Some((b"g".to_vec(), 0, [2; 32])),
-                vec![item("a", 1, b"late")],
-                usize::MAX
-            ),
+            s.deliver_sealed(claim(b"late", 0), vec![item("a", 1, b"late")], usize::MAX),
             SealedOutcome::Conflict
         );
     }

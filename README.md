@@ -31,13 +31,21 @@ They never get a key.
   the clear header every MLS `PrivateMessage` carries (group ID, epoch, content type),
   accepts the first commit it sees for each group and epoch, and answers `409` to any
   other, which queues nothing: that member processes the winner and tries again. A
-  commit claims its epoch only if it reaches at least one mailbox (a right token), and
+  commit must also carry the group's *epoch key*: a secret derived from the MLS epoch
+  it commits to, which only that epoch's members know. The server holds just its hash,
+  learned from the commit before (the first commit it sees for a group sets it), and
+  answers `403` without the right one. So someone who has left can't claim the group's
+  next change, even though they still hold the others' delivery tokens. A
+  commit claims its epoch only if the commit itself reaches at least one mailbox (a
+  right token); if it reaches none, nothing in the send is queued, its Welcome
+  included. A member alone in a group sends its commit to the people it adds. And
   epochs stay settled after the server forgets their commit (it keeps the last 256).
   Resending the winning commit is safe: mailboxes that already have it don't get it
   twice. A
   commit travels with the Welcome for anyone it adds, queued at the same moment, so
   nobody can message the newcomer before they've joined. Only `PrivateMessage` and
-  `Welcome` are accepted sealed.
+  `Welcome` are accepted sealed. Epoch keys are kept 400 days after a group's last
+  change (in memory, like everything else for now).
 - **Key-package directory.** Each device publishes one-time MLS key packages with its
   device certificate. The server checks the certificate's signature so nobody can fill
   someone else's directory. Clients still verify every package themselves.
@@ -74,8 +82,8 @@ What the server still learns, by design for now: who sends friend requests to wh
 (that's the price of rate-limiting them), the IP address a sealed send comes from,
 which mailboxes share a group (its ID is in the clear header), and message sizes
 (padded to 64 bytes). A member who leaves a group still holds the others' delivery
-tokens; tokens can't be rotated yet, so a former member who knows the group ID could
-still post a bogus commit that claims the group's next epoch and stalls changes to it.
+tokens, so they could still fill those mailboxes with junk (which the members drop
+unread); they can no longer change or stall the group.
 
 ![The debug view: queued ciphertext per device, no senders](docs/debug-view.png)
 
@@ -152,7 +160,7 @@ as clients print them. Everything except `/health`, `/v1/auth/*`, `/v1/sealed` a
 | `GET /v1/key-packages/count` | → `{count}` waiting for this device |
 | `POST /v1/key-packages/claim` | `{account}` → `{keyPackages: [{deviceId, keyPackage}]}`, one per device, each used once |
 | `PUT /v1/mailbox/token` | `{verifier}` → `{accepted}`: SHA-256 of this device's delivery token |
-| `POST /v1/sealed` | **No session.** `{messages: [{to, token, payload}]}` → `{accepted, rejected[]}` (mailboxes whose token didn't match, or that are full). Payloads must be MLS `PrivateMessage` or `Welcome`. A send with a commit holds only that commit (to the other members) and its Welcome; `409` if another commit for that group and epoch came first. |
+| `POST /v1/sealed` | **No session.** `{messages: [{to, token, payload}], epochKey?: {key, next}}` → `{accepted, rejected[], committed}` (rejected: mailboxes whose token didn't match, or that are full; committed: a commit in the send now holds its epoch). Payloads must be MLS `PrivateMessage` or `Welcome`. A send with a commit holds only that commit (to the other members) and its Welcome, and needs `epochKey` (the commit's epoch key and the SHA-256 of the next one) unless it resends a commit that already won; `409` if another commit for that group and epoch came first, `403` if the epoch key is wrong. |
 | `POST /v1/requests` | A friend request: `{messages: [{to, payload}]}` (one account's devices, at most 20 payloads; only a Welcome and non-commit messages in a direct message) → `{accepted}`. `400` otherwise; `429` past the daily limits or when a mailbox is full. |
 | `GET /v1/mailbox?wait=N` | → `{messages: [{id, payload, receivedAtMs}]}`; waits up to N s (max 30) when empty |
 | `POST /v1/mailbox/ack` | `{ids[]}` → `{accepted}`; deletes them |

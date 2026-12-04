@@ -12,7 +12,9 @@ use base64::Engine;
 
 use sha2::{Digest, Sha256};
 
-use crate::state::{RequestLimits, RequestRefused, SealedItem, SealedOutcome, Session};
+use crate::state::{
+    CommitClaim, RequestLimits, RequestRefused, SealedItem, SealedOutcome, Session,
+};
 use crate::{auth, mls_header, Service};
 
 /// Request and response bodies. Clients mirror these in `sotto-core`.
@@ -140,6 +142,20 @@ pub mod wire {
     #[serde(rename_all = "camelCase")]
     pub struct SealedSend {
         pub messages: Vec<SealedOutgoing>,
+        /// With a commit: proof the sender is in the group at the commit's epoch. Needed
+        /// to claim the epoch, not to resend the commit that won it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub epoch_key: Option<EpochKey>,
+    }
+
+    /// A group epoch's key (derived from MLS, known only to its members), and the
+    /// SHA-256 of the next epoch's, which the commit's own members will know. Both
+    /// base64.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct EpochKey {
+        pub key: String,
+        pub next: String,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +165,10 @@ pub mod wire {
         /// Mailboxes that weren't reached: wrong or missing token, or full.
         #[serde(default)]
         pub rejected: Vec<String>,
+        /// A send with a commit: the commit holds its epoch now (some member has it).
+        /// When false, nothing in the send was queued.
+        #[serde(default)]
+        pub committed: bool,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -420,9 +440,11 @@ pub async fn send_request(
 /// which only people the recipient shared it with (inside end-to-end encryption) have.
 ///
 /// If the payloads include a commit, they must all be that one commit (to every other
-/// member) or its Welcome (to the people it adds), and the first commit to reach the server for that group and epoch wins.
-/// A later one gets 409 and nothing is queued: its sender processes the winner and
-/// tries again.
+/// member) or its Welcome (to the people it adds), and the first commit to reach the
+/// server for that group and epoch wins. A later one gets 409 and nothing is queued:
+/// its sender processes the winner and tries again. A commit carries the epoch's key,
+/// which only members at that epoch can derive; without the right one it gets 403, so
+/// someone who has left can't claim the group's next change.
 pub async fn send_sealed(
     State(svc): State<Arc<Service>>,
     Json(req): Json<wire::SealedSend>,
@@ -467,16 +489,50 @@ pub async fn send_sealed(
             "a commit is sent on its own (with its Welcome)",
         ));
     }
+    let claim = match commit {
+        None => None,
+        Some((group, epoch, hash)) => {
+            let keys = match &req.epoch_key {
+                None => None,
+                Some(k) => {
+                    let key = b64(&k.key, "epoch key")?;
+                    if key.len() != 32 {
+                        return Err(ApiError::bad("epoch key is not 32 bytes"));
+                    }
+                    let next: [u8; 32] = b64(&k.next, "next epoch key")?
+                        .try_into()
+                        .map_err(|_| ApiError::bad("next epoch key hash is not 32 bytes"))?;
+                    Some((key, next))
+                }
+            };
+            Some(CommitClaim {
+                group,
+                epoch,
+                hash,
+                keys,
+            })
+        }
+    };
     match svc
         .store
-        .deliver_sealed(commit, items, svc.config.max_queued)
+        .deliver_sealed(claim, items, svc.config.max_queued)
     {
-        SealedOutcome::Delivered { accepted, rejected } => {
-            Ok(Json(wire::SealedAccepted { accepted, rejected }))
-        }
+        SealedOutcome::Delivered {
+            accepted,
+            rejected,
+            committed,
+        } => Ok(Json(wire::SealedAccepted {
+            accepted,
+            rejected,
+            committed,
+        })),
         SealedOutcome::Conflict => Err(ApiError(
             StatusCode::CONFLICT,
             "another change to this group came first".into(),
+        )),
+        SealedOutcome::NotMember => Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "only someone in the group now can change it".into(),
         )),
     }
 }
