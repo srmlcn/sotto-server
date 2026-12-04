@@ -112,7 +112,13 @@ struct EpochKey {
     epoch: u64,
     verifier: [u8; 32],
     last_ms: u64,
+    /// The last few winning commits (epoch, hash), so one can still be resent to
+    /// members it missed after `epochs` has forgotten the group.
+    recent: VecDeque<(u64, [u8; 32])>,
 }
+
+/// Winning commits kept with a group's epoch key.
+const RECENT_WINNERS: usize = 16;
 
 #[derive(Debug)]
 struct Winner {
@@ -306,6 +312,21 @@ impl Store {
                 Some(w) if w.hash != hash => return SealedOutcome::Conflict,
                 Some(_) => {}
                 // It reaches someone (checked above), so it claims the epoch.
+                // A winner from before the group went quiet, resent: it already
+                // holds its epoch.
+                None if inner
+                    .keys
+                    .get(&group)
+                    .is_some_and(|k| k.recent.contains(&(epoch, hash))) =>
+                {
+                    g.committed.insert(
+                        epoch,
+                        Winner {
+                            hash,
+                            queued: HashSet::new(),
+                        },
+                    );
+                }
                 None => {
                     // Only someone in the group at this epoch knows its key, so a
                     // former member can't claim the group's next change.
@@ -321,12 +342,22 @@ impl Store {
                         // The first commit the server sees for a group sets its key.
                         _ => {}
                     }
+                    let mut recent = inner
+                        .keys
+                        .remove(&group)
+                        .map(|k| k.recent)
+                        .unwrap_or_default();
+                    recent.push_back((epoch, hash));
+                    while recent.len() > RECENT_WINNERS {
+                        recent.pop_front();
+                    }
                     inner.keys.insert(
                         group.clone(),
                         EpochKey {
                             epoch: epoch.saturating_add(1),
                             verifier: next,
                             last_ms: now,
+                            recent,
                         },
                     );
                     g.committed.insert(
@@ -800,6 +831,35 @@ mod tests {
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
         assert_eq!(s.peek("a", 10, usize::MAX).len(), 2);
+    }
+
+    #[test]
+    fn a_winner_can_be_resent_after_the_group_goes_quiet() {
+        let s = Store::default();
+        s.set_verifier("a", [1; 32]);
+        assert!(matches!(
+            s.deliver_sealed(claim(b"c1", 3), vec![item("a", 1, b"c1")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        // 30 quiet days: the commit history goes, the epoch key stays.
+        s.lock().epochs.clear();
+        let mut resend = claim(b"c1", 3).unwrap();
+        resend.keys = None;
+        assert!(matches!(
+            s.deliver_sealed(Some(resend.clone()), vec![item("a", 1, b"c1")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        // Not queued twice once it's known again.
+        assert!(matches!(
+            s.deliver_sealed(Some(resend), vec![item("a", 1, b"c1")], 10),
+            SealedOutcome::Delivered { accepted: 1, .. }
+        ));
+        assert_eq!(s.peek("a", 10, usize::MAX).len(), 2);
+        // Another commit for that old epoch is still refused.
+        assert_eq!(
+            s.deliver_sealed(claim(b"other", 3), vec![item("a", 1, b"other")], 10),
+            SealedOutcome::Conflict
+        );
     }
 
     #[test]
