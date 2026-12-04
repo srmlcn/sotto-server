@@ -297,8 +297,22 @@ impl Store {
         // A commit claims its epoch only if the commit itself reaches someone. If it
         // can't, nothing in the send is queued (not even its Welcome, for a change that
         // won't happen).
-        let commit_reaches =
-            commit.is_none() || items.iter().zip(&ok).any(|(i, ok)| *ok && is_commit(i));
+        // A resend of the commit that already won holds its epoch whatever happens to
+        // this send (its answer may have been lost after it filled the last mailbox).
+        let already_won = commit.as_ref().is_some_and(|c| {
+            inner
+                .epochs
+                .get(&c.group)
+                .and_then(|g| g.committed.get(&c.epoch))
+                .is_some_and(|w| w.hash == c.hash)
+                || inner
+                    .keys
+                    .get(&c.group)
+                    .is_some_and(|k| k.recent.contains(&(c.epoch, c.hash)))
+        });
+        let commit_reaches = commit.is_none()
+            || already_won
+            || items.iter().zip(&ok).any(|(i, ok)| *ok && is_commit(i));
         if !commit_reaches {
             let mut rejected: Vec<String> = Vec::new();
             for i in items {
@@ -842,6 +856,23 @@ mod tests {
             }
         );
         assert_eq!(s.peek("a", 10, usize::MAX)[1].payload, b"c1".to_vec());
+        // The answer got lost and the sender retries: the mailbox is full now, but the
+        // commit already holds its epoch, and the sender must hear that.
+        let out = s.deliver_sealed(
+            claim(b"c1", 1),
+            vec![item("a", 1, b"c1"), item("a", 1, b"welcome")],
+            2,
+        );
+        assert!(
+            matches!(
+                out,
+                SealedOutcome::Delivered {
+                    committed: true,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
