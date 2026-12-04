@@ -68,6 +68,10 @@ pub enum SealedOutcome {
     Delivered {
         accepted: usize,
         rejected: Vec<String>,
+        /// The send held a commit and it now holds its epoch (newly, or resent): at
+        /// least one member's mailbox has it. A device can be in `rejected` even then
+        /// (its Welcome didn't fit), so this is what says whether the change happened.
+        committed: bool,
     },
     /// Another commit for this group's epoch got here first. Nothing was queued.
     Conflict,
@@ -271,20 +275,30 @@ impl Store {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let now = now_ms();
+        // The commit goes into mailboxes before anything else in the send, so if it
+        // claims its epoch, it's in at least one of them.
+        let hash = commit.as_ref().map(|c| c.hash);
+        let is_commit = |i: &SealedItem| {
+            hash.is_some_and(|h| <[u8; 32]>::from(Sha256::digest(&i.payload)) == h)
+        };
+        let mut items = items;
+        items.sort_by_key(|i| !is_commit(i));
         let ok: Vec<bool> = items
             .iter()
-            .map(|i| inner.verifiers.get(&i.to) == Some(&i.token_hash))
+            .map(|i| {
+                inner.verifiers.get(&i.to) == Some(&i.token_hash)
+                    && inner
+                        .mailboxes
+                        .get(&i.to)
+                        .is_none_or(|m| m.messages.len() < max_queued)
+            })
             .collect();
         let mut winner = None;
         // A commit claims its epoch only if the commit itself reaches someone. If it
         // can't, nothing in the send is queued (not even its Welcome, for a change that
         // won't happen).
-        let commit_reaches = commit.as_ref().is_none_or(|c| {
-            items
-                .iter()
-                .zip(&ok)
-                .any(|(i, ok)| *ok && <[u8; 32]>::from(Sha256::digest(&i.payload)) == c.hash)
-        });
+        let commit_reaches =
+            commit.is_none() || items.iter().zip(&ok).any(|(i, ok)| *ok && is_commit(i));
         if !commit_reaches {
             let mut rejected: Vec<String> = Vec::new();
             for i in items {
@@ -295,6 +309,7 @@ impl Store {
             return SealedOutcome::Delivered {
                 accepted: 0,
                 rejected,
+                committed: false,
             };
         }
         if let Some(CommitClaim {
@@ -405,7 +420,11 @@ impl Store {
             inner.stats.sealed += 1;
             accepted += 1;
         }
-        SealedOutcome::Delivered { accepted, rejected }
+        SealedOutcome::Delivered {
+            accepted,
+            rejected,
+            committed: winner.is_some(),
+        }
     }
 
     /// The account a device belongs to, from the key-package directory (whose uploads
@@ -709,7 +728,8 @@ mod tests {
             out,
             SealedOutcome::Delivered {
                 accepted: 1,
-                rejected: vec!["b".into(), "c".into()]
+                rejected: vec!["b".into(), "c".into()],
+                committed: false
             }
         );
         assert_eq!(s.peek("a", 10, usize::MAX).len(), 1);
@@ -727,7 +747,8 @@ mod tests {
             out,
             SealedOutcome::Delivered {
                 accepted: 0,
-                rejected: vec!["a".into()]
+                rejected: vec!["a".into()],
+                committed: false
             }
         );
     }
@@ -766,7 +787,8 @@ mod tests {
             s.deliver_sealed(c(b"forged"), vec![item("a", 2, b"forged")], 10),
             SealedOutcome::Delivered {
                 accepted: 0,
-                rejected: vec!["a".into()]
+                rejected: vec!["a".into()],
+                committed: false
             }
         );
         // Nor does one whose Welcome gets through but whose commit doesn't: nothing is
@@ -780,7 +802,8 @@ mod tests {
             ),
             SealedOutcome::Delivered {
                 accepted: 0,
-                rejected: vec!["a".into(), "new".into()]
+                rejected: vec!["a".into(), "new".into()],
+                committed: false
             }
         );
         assert!(s.peek("new", 10, usize::MAX).is_empty());
@@ -788,6 +811,37 @@ mod tests {
             s.deliver_sealed(c(b"real"), vec![item("a", 1, b"real")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
+    }
+
+    #[test]
+    fn a_commit_that_only_reaches_full_mailboxes_claims_nothing() {
+        let s = Store::default();
+        s.set_verifier("a", [1; 32]);
+        s.enqueue("a", b"old".to_vec());
+        assert_eq!(
+            s.deliver_sealed(claim(b"c1", 1), vec![item("a", 1, b"c1")], 1),
+            SealedOutcome::Delivered {
+                accepted: 0,
+                rejected: vec!["a".into()],
+                committed: false
+            }
+        );
+        // The commit goes in before its Welcome, so a Welcome that doesn't fit leaves
+        // its device in `rejected` but the change still happened.
+        let out = s.deliver_sealed(
+            claim(b"c1", 1),
+            vec![item("a", 1, b"welcome"), item("a", 1, b"c1")],
+            2,
+        );
+        assert_eq!(
+            out,
+            SealedOutcome::Delivered {
+                accepted: 1,
+                rejected: vec!["a".into()],
+                committed: true
+            }
+        );
+        assert_eq!(s.peek("a", 10, usize::MAX)[1].payload, b"c1".to_vec());
     }
 
     #[test]

@@ -165,6 +165,10 @@ pub mod wire {
         /// Mailboxes that weren't reached: wrong or missing token, or full.
         #[serde(default)]
         pub rejected: Vec<String>,
+        /// A send with a commit: the commit holds its epoch now (some member has it).
+        /// When false, nothing in the send was queued.
+        #[serde(default)]
+        pub committed: bool,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,9 +517,15 @@ pub async fn send_sealed(
         .store
         .deliver_sealed(claim, items, svc.config.max_queued)
     {
-        SealedOutcome::Delivered { accepted, rejected } => {
-            Ok(Json(wire::SealedAccepted { accepted, rejected }))
-        }
+        SealedOutcome::Delivered {
+            accepted,
+            rejected,
+            committed,
+        } => Ok(Json(wire::SealedAccepted {
+            accepted,
+            rejected,
+            committed,
+        })),
         SealedOutcome::Conflict => Err(ApiError(
             StatusCode::CONFLICT,
             "another change to this group came first".into(),
