@@ -36,7 +36,9 @@ They never get a key.
   learned from the commit before (the first commit it sees for a group sets it), and
   answers `403` without the right one. So someone who has left can't claim the group's
   next change, even though they still hold the others' delivery tokens. A
-  commit claims its epoch only if it reaches at least one mailbox (a right token), and
+  commit claims its epoch only if the commit itself reaches at least one mailbox (a
+  right token); if it reaches none, nothing in the send is queued, its Welcome
+  included. A member alone in a group sends its commit to the people it adds. And
   epochs stay settled after the server forgets their commit (it keeps the last 256).
   Resending the winning commit is safe: mailboxes that already have it don't get it
   twice. A

@@ -270,6 +270,27 @@ impl Store {
             .map(|i| inner.verifiers.get(&i.to) == Some(&i.token_hash))
             .collect();
         let mut winner = None;
+        // A commit claims its epoch only if the commit itself reaches someone. If it
+        // can't, nothing in the send is queued (not even its Welcome, for a change that
+        // won't happen).
+        let commit_reaches = commit.as_ref().is_none_or(|c| {
+            items
+                .iter()
+                .zip(&ok)
+                .any(|(i, ok)| *ok && <[u8; 32]>::from(Sha256::digest(&i.payload)) == c.hash)
+        });
+        if !commit_reaches {
+            let mut rejected: Vec<String> = Vec::new();
+            for i in items {
+                if !rejected.contains(&i.to) {
+                    rejected.push(i.to);
+                }
+            }
+            return SealedOutcome::Delivered {
+                accepted: 0,
+                rejected,
+            };
+        }
         if let Some(CommitClaim {
             group,
             epoch,
@@ -284,9 +305,7 @@ impl Store {
             match g.committed.get(&epoch) {
                 Some(w) if w.hash != hash => return SealedOutcome::Conflict,
                 Some(_) => {}
-                // A commit only claims the epoch once it reaches someone: a send with
-                // no valid token can't hold up the group.
-                None if !ok.contains(&true) => {}
+                // It reaches someone (checked above), so it claims the epoch.
                 None => {
                     // Only someone in the group at this epoch knows its key, so a
                     // former member can't claim the group's next change.
@@ -631,12 +650,13 @@ mod tests {
         }
     }
 
-    /// A commit for group "g" at `epoch` whose epoch key is the epoch's bytes.
-    fn claim(hash: u8, epoch: u64) -> Option<CommitClaim> {
+    /// `payload` as a commit for group "g" at `epoch`, whose epoch key is the epoch's
+    /// bytes.
+    fn claim(payload: &[u8], epoch: u64) -> Option<CommitClaim> {
         Some(CommitClaim {
             group: b"g".to_vec(),
             epoch,
-            hash: [hash; 32],
+            hash: Sha256::digest(payload).into(),
             keys: Some((
                 epoch.to_be_bytes().to_vec(),
                 Sha256::digest(epoch.saturating_add(1).to_be_bytes()).into(),
@@ -687,20 +707,20 @@ mod tests {
         s.set_verifier("a", [1; 32]);
         let c = claim;
         assert!(matches!(
-            s.deliver_sealed(c(1, 4), vec![item("a", 1, b"c1")], 10),
+            s.deliver_sealed(c(b"c1", 4), vec![item("a", 1, b"c1")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
         assert_eq!(
-            s.deliver_sealed(c(2, 4), vec![item("a", 1, b"c2")], 10),
+            s.deliver_sealed(c(b"c2", 4), vec![item("a", 1, b"c2")], 10),
             SealedOutcome::Conflict
         );
         // The winner may be resent (and isn't queued twice); the next epoch is open.
         assert!(matches!(
-            s.deliver_sealed(c(1, 4), vec![item("a", 1, b"c1")], 10),
+            s.deliver_sealed(c(b"c1", 4), vec![item("a", 1, b"c1")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
         assert!(matches!(
-            s.deliver_sealed(c(2, 5), vec![item("a", 1, b"c2")], 10),
+            s.deliver_sealed(c(b"c2", 5), vec![item("a", 1, b"c2")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
         assert_eq!(s.peek("a", 10, usize::MAX).len(), 2);
@@ -710,16 +730,31 @@ mod tests {
     fn a_commit_nobody_can_receive_claims_nothing() {
         let s = Store::default();
         s.set_verifier("a", [1; 32]);
-        let c = |hash: u8| claim(hash, 7);
+        let c = |payload: &[u8]| claim(payload, 7);
         assert_eq!(
-            s.deliver_sealed(c(9), vec![item("a", 2, b"forged")], 10),
+            s.deliver_sealed(c(b"forged"), vec![item("a", 2, b"forged")], 10),
             SealedOutcome::Delivered {
                 accepted: 0,
                 rejected: vec!["a".into()]
             }
         );
+        // Nor does one whose Welcome gets through but whose commit doesn't: nothing is
+        // queued, so nobody joins a change that never happened.
+        s.set_verifier("new", [3; 32]);
+        assert_eq!(
+            s.deliver_sealed(
+                c(b"lost"),
+                vec![item("a", 2, b"lost"), item("new", 3, b"welcome")],
+                10
+            ),
+            SealedOutcome::Delivered {
+                accepted: 0,
+                rejected: vec!["a".into(), "new".into()]
+            }
+        );
+        assert!(s.peek("new", 10, usize::MAX).is_empty());
         assert!(matches!(
-            s.deliver_sealed(c(1), vec![item("a", 1, b"real")], 10),
+            s.deliver_sealed(c(b"real"), vec![item("a", 1, b"real")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
     }
@@ -730,11 +765,11 @@ mod tests {
         s.set_verifier("a", [1; 32]);
         // The first commit sets the key for epoch 4.
         assert!(matches!(
-            s.deliver_sealed(claim(1, 3), vec![item("a", 1, b"c1")], 10),
+            s.deliver_sealed(claim(b"c1", 3), vec![item("a", 1, b"c1")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
         // A former member knows epoch 3's key but not epoch 4's.
-        let mut stale = claim(2, 4).unwrap();
+        let mut stale = claim(b"bogus", 4).unwrap();
         stale.keys.as_mut().unwrap().0 = 3u64.to_be_bytes().to_vec();
         assert_eq!(
             s.deliver_sealed(Some(stale), vec![item("a", 1, b"bogus")], 10),
@@ -742,11 +777,11 @@ mod tests {
         );
         // Nor can anyone skip ahead to an epoch the group hasn't reached.
         assert_eq!(
-            s.deliver_sealed(claim(2, 9), vec![item("a", 1, b"ahead")], 10),
+            s.deliver_sealed(claim(b"ahead", 9), vec![item("a", 1, b"ahead")], 10),
             SealedOutcome::NotMember
         );
         // A commit without the key claims nothing either.
-        let mut keyless = claim(2, 4).unwrap();
+        let mut keyless = claim(b"keyless", 4).unwrap();
         keyless.keys = None;
         assert_eq!(
             s.deliver_sealed(Some(keyless), vec![item("a", 1, b"keyless")], 10),
@@ -755,10 +790,10 @@ mod tests {
         // None claimed anything: a member's commit for epoch 4 still goes through, and
         // can be resent without its key (to members it missed the first time).
         assert!(matches!(
-            s.deliver_sealed(claim(3, 4), vec![item("a", 1, b"c2")], 10),
+            s.deliver_sealed(claim(b"c2", 4), vec![item("a", 1, b"c2")], 10),
             SealedOutcome::Delivered { accepted: 1, .. }
         ));
-        let mut resend = claim(3, 4).unwrap();
+        let mut resend = claim(b"c2", 4).unwrap();
         resend.keys = None;
         assert!(matches!(
             s.deliver_sealed(Some(resend), vec![item("a", 1, b"c2")], 10),
@@ -773,7 +808,7 @@ mod tests {
         s.set_verifier("a", [1; 32]);
         for epoch in 0..=EPOCHS_KEPT as u64 {
             let out = s.deliver_sealed(
-                claim(1, epoch),
+                claim(&epoch.to_be_bytes(), epoch),
                 vec![item("a", 1, &epoch.to_be_bytes())],
                 usize::MAX,
             );
@@ -781,7 +816,7 @@ mod tests {
         }
         // Epoch 0's commit is no longer remembered, but another one is still refused.
         assert_eq!(
-            s.deliver_sealed(claim(2, 0), vec![item("a", 1, b"late")], usize::MAX),
+            s.deliver_sealed(claim(b"late", 0), vec![item("a", 1, b"late")], usize::MAX),
             SealedOutcome::Conflict
         );
     }
