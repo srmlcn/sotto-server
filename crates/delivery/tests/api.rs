@@ -475,9 +475,9 @@ async fn sealed_sends_need_no_session_but_the_recipients_token() {
     let (status, _) = call(
         &app,
         "PUT",
-        "/v1/mailbox/token",
+        "/v1/mailbox/tokens",
         Some(&tb),
-        Some(json!({"verifier": STANDARD.encode(verifier)})),
+        Some(json!({"add": [{"verifier": STANDARD.encode(verifier), "group": STANDARD.encode(b"g")}]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -511,6 +511,9 @@ async fn sealed_sends_need_no_session_but_the_recipients_token() {
     // Right token, no session: queued.
     let (_, v) = send(token, private_message(b"g", 1, 1, 0)).await;
     assert_eq!(v["accepted"], 1);
+    // The token is for group "g": it doesn't carry anything from another group.
+    let (_, v) = send(token, private_message(b"h", 1, 3, 0)).await;
+    assert_eq!(v["accepted"], 0);
     // Two commits for epoch 1: the first wins, the second is told to catch up.
     let (status, _) = send(token, private_message(b"g", 1, 3, 1)).await;
     assert_eq!(status, StatusCode::OK);

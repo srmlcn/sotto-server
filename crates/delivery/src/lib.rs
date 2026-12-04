@@ -156,7 +156,7 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/v1/key-packages/claim", post(api::claim_key_packages))
         .route("/v1/requests", post(api::send_request))
         .route("/v1/sealed", post(api::send_sealed))
-        .route("/v1/mailbox/token", put(api::set_token))
+        .route("/v1/mailbox/tokens", put(api::set_tokens))
         .route("/v1/mailbox", get(api::fetch))
         .route("/v1/mailbox/ack", post(api::ack))
         .route("/v1/kt/head", get(api::kt_head))

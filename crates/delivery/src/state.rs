@@ -38,8 +38,13 @@ pub struct SealedItem {
     pub to: String,
     /// SHA-256 of the recipient's delivery token, as presented by the sender.
     pub token_hash: [u8; 32],
+    /// The group the payload is in, from its clear header; `None` for a Welcome.
+    pub group: Option<Vec<u8>>,
     pub payload: Vec<u8>,
 }
+
+/// (token, group) pairs a device keeps at once: about one per conversation it's in.
+pub const MAX_TOKENS: usize = 4096;
 
 /// What happened to a sealed send.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,9 +129,11 @@ struct Inner {
     /// claimable twice.
     seen_key_packages: HashSet<[u8; 32]>,
     next_id: u64,
-    /// device ID -> SHA-256 of its delivery token. Holding the token is what lets a
-    /// sealed sender reach that mailbox.
-    verifiers: HashMap<String, [u8; 32]>,
+    /// device ID -> SHA-256 of each of its delivery tokens -> the groups (conversations)
+    /// that token is for. A sealed message in a group reaches the device only with a
+    /// token for that group, so a token someone kept after leaving one conversation
+    /// opens only what it was shared in, and the device can take it back there.
+    verifiers: HashMap<String, HashMap<[u8; 32], HashSet<Vec<u8>>>>,
     /// group ID -> the commits accepted for it, by epoch.
     epochs: HashMap<Vec<u8>, GroupEpochs>,
     /// device ID -> when it sent friend requests, oldest first.
@@ -214,9 +221,34 @@ impl Store {
         self.lock().stats
     }
 
-    /// Sets the SHA-256 of a device's delivery token, replacing any earlier one.
-    pub fn set_verifier(&self, device_id: &str, verifier: [u8; 32]) {
-        self.lock().verifiers.insert(device_id.to_owned(), verifier);
+    /// Lets delivery tokens (their SHA-256) reach a device in groups (`add`), and stops
+    /// them (`remove`). Returns how many (token, group) pairs the device holds, or
+    /// `None` (nothing changed) if that would be more than [`MAX_TOKENS`].
+    pub fn set_verifiers(
+        &self,
+        device_id: &str,
+        add: Vec<([u8; 32], Vec<u8>)>,
+        remove: Vec<([u8; 32], Vec<u8>)>,
+    ) -> Option<usize> {
+        let mut inner = self.lock();
+        let mut v = inner.verifiers.get(device_id).cloned().unwrap_or_default();
+        for (hash, group) in remove {
+            if let Some(groups) = v.get_mut(&hash) {
+                groups.remove(&group);
+                if groups.is_empty() {
+                    v.remove(&hash);
+                }
+            }
+        }
+        for (hash, group) in add {
+            v.entry(hash).or_default().insert(group);
+        }
+        let n: usize = v.values().map(HashSet::len).sum();
+        if n > MAX_TOKENS {
+            return None;
+        }
+        inner.verifiers.insert(device_id.to_owned(), v);
+        Some(n)
     }
 
     /// Queues a sealed send. If it carries a commit (`commit` is its group and epoch),
@@ -232,9 +264,17 @@ impl Store {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let now = now_ms();
+        // The token must be the device's, and for a group message, the one for that
+        // group. A Welcome (whose group is encrypted) may use any of the device's.
         let ok: Vec<bool> = items
             .iter()
-            .map(|i| inner.verifiers.get(&i.to) == Some(&i.token_hash))
+            .map(|i| {
+                inner
+                    .verifiers
+                    .get(&i.to)
+                    .and_then(|v| v.get(&i.token_hash))
+                    .is_some_and(|groups| i.group.as_ref().is_none_or(|g| groups.contains(g)))
+            })
             .collect();
         let mut winner = None;
         if let Some((group, epoch, hash)) = commit {
@@ -560,19 +600,81 @@ mod tests {
         assert_eq!(s.peek("dev", 2, usize::MAX).len(), 2);
     }
 
+    /// A message in group "g".
     fn item(to: &str, token: u8, payload: &[u8]) -> SealedItem {
         SealedItem {
             to: to.into(),
             token_hash: [token; 32],
+            group: Some(b"g".to_vec()),
             payload: payload.to_vec(),
         }
+    }
+
+    /// Gives `device` token `t`, for group "g".
+    fn token(s: &Store, device: &str, t: u8) {
+        s.set_verifiers(device, vec![([t; 32], b"g".to_vec())], Vec::new())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_token_opens_only_its_own_group() {
+        let s = Store::default();
+        s.set_verifiers(
+            "a",
+            vec![
+                ([1; 32], b"g".to_vec()),
+                ([2; 32], b"h".to_vec()),
+                ([3; 32], b"g".to_vec()),
+                ([3; 32], b"h".to_vec()),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        let send = |t: u8, group: Option<&[u8]>| {
+            s.deliver_sealed(
+                None,
+                vec![SealedItem {
+                    to: "a".into(),
+                    token_hash: [t; 32],
+                    group: group.map(<[u8]>::to_vec),
+                    payload: b"x".to_vec(),
+                }],
+                10,
+            )
+        };
+        let reached = |o: SealedOutcome| matches!(o, SealedOutcome::Delivered { accepted: 1, .. });
+        assert!(reached(send(1, Some(b"g"))));
+        // The token for "h" doesn't reach "a" with a message in "g".
+        assert!(!reached(send(2, Some(b"g"))));
+        // A Welcome (group unknown) may use any of the device's tokens.
+        assert!(reached(send(2, None)));
+        // One token may serve several groups; taken back from one, it still opens the other.
+        assert!(reached(send(3, Some(b"g"))));
+        s.set_verifiers("a", Vec::new(), vec![([3; 32], b"g".to_vec())])
+            .unwrap();
+        assert!(!reached(send(3, Some(b"g"))));
+        assert!(reached(send(3, Some(b"h"))));
+        // Taken back from its only group, a token opens nothing.
+        s.set_verifiers("a", Vec::new(), vec![([1; 32], b"g".to_vec())])
+            .unwrap();
+        assert!(!reached(send(1, Some(b"g"))));
+        assert!(!reached(send(1, None)));
+        // A device can't hold more than MAX_TOKENS.
+        let many: Vec<_> = (0..MAX_TOKENS as u32)
+            .map(|i| {
+                let mut h = [0u8; 32];
+                h[..4].copy_from_slice(&i.to_be_bytes());
+                (h, b"g".to_vec())
+            })
+            .collect();
+        assert_eq!(s.set_verifiers("a", many, Vec::new()), None);
     }
 
     #[test]
     fn sealed_sends_need_the_mailbox_token() {
         let s = Store::default();
-        s.set_verifier("a", [1; 32]);
-        s.set_verifier("b", [2; 32]);
+        token(&s, "a", 1);
+        token(&s, "b", 2);
         let out = s.deliver_sealed(
             None,
             vec![item("a", 1, b"x"), item("b", 9, b"x"), item("c", 0, b"x")],
@@ -608,7 +710,7 @@ mod tests {
     #[test]
     fn the_first_commit_for_an_epoch_wins() {
         let s = Store::default();
-        s.set_verifier("a", [1; 32]);
+        token(&s, "a", 1);
         let c = |hash: u8, epoch| Some((b"g".to_vec(), epoch, [hash; 32]));
         assert!(matches!(
             s.deliver_sealed(c(1, 4), vec![item("a", 1, b"c1")], 10),
@@ -633,7 +735,7 @@ mod tests {
     #[test]
     fn a_commit_nobody_can_receive_claims_nothing() {
         let s = Store::default();
-        s.set_verifier("a", [1; 32]);
+        token(&s, "a", 1);
         let c = |hash: u8| Some((b"g".to_vec(), 7, [hash; 32]));
         assert_eq!(
             s.deliver_sealed(c(9), vec![item("a", 2, b"forged")], 10),
@@ -651,7 +753,7 @@ mod tests {
     #[test]
     fn forgotten_epochs_stay_settled() {
         let s = Store::default();
-        s.set_verifier("a", [1; 32]);
+        token(&s, "a", 1);
         for epoch in 0..=EPOCHS_KEPT as u64 {
             let out = s.deliver_sealed(
                 Some((b"g".to_vec(), epoch, [1; 32])),

@@ -14,8 +14,13 @@ They never get a key.
   entries hold the payload, its size and arrival time. There is no sender field.
 - **Sealed sender.** Everything sent to a conversation arrives on `POST /v1/sealed`
   with **no session**: each payload carries its recipient's *delivery token* instead.
-  A device registers only the token's SHA-256 (`PUT /v1/mailbox/token`) and shares the
-  token itself inside MLS, with friends and group members. So the server learns which
+  A device registers only each token's SHA-256 (`PUT /v1/mailbox/tokens`) and shares the
+  token itself inside MLS. Tokens belong to one conversation: the device registers each
+  token for the MLS group it was shared in, and the server accepts a group message only
+  with a token registered for that group (a Welcome, which the server can't tie to a
+  group, may use any of the device's tokens). When someone leaves a group, the members
+  who stay switch to new tokens for it, so the leaver's copies stop working. So the
+  server learns which
   mailbox a message goes to, never who sent it. Clients use a separate QUIC connection
   for sealed sends that never signs in. A full mailbox (10,000 messages) takes no more
   until its device catches up.
@@ -151,7 +156,7 @@ as clients print them. Everything except `/health`, `/v1/auth/*`, `/v1/sealed` a
 | `PUT /v1/key-packages` | `{certificate, keyPackages[]}` → `{count}`. Certificate must be for the signed-in device. |
 | `GET /v1/key-packages/count` | → `{count}` waiting for this device |
 | `POST /v1/key-packages/claim` | `{account}` → `{keyPackages: [{deviceId, keyPackage}]}`, one per device, each used once |
-| `PUT /v1/mailbox/token` | `{verifier}` → `{accepted}`: SHA-256 of this device's delivery token |
+| `PUT /v1/mailbox/tokens` | `{add: [{verifier, group}], remove: [{verifier, group}]}` → `{accepted}` (tokens now held): SHA-256 of a delivery token and the MLS group ID it opens. A token may open several groups; it is forgotten once it opens none. At most 4,096 (token, group) pairs per device. |
 | `POST /v1/sealed` | **No session.** `{messages: [{to, token, payload}]}` → `{accepted, rejected[]}` (mailboxes whose token didn't match, or that are full). Payloads must be MLS `PrivateMessage` or `Welcome`. A send with a commit holds only that commit (to the other members) and its Welcome; `409` if another commit for that group and epoch came first. |
 | `POST /v1/requests` | A friend request: `{messages: [{to, payload}]}` (one account's devices, at most 20 payloads; only a Welcome and non-commit messages in a direct message) → `{accepted}`. `400` otherwise; `429` past the daily limits or when a mailbox is full. |
 | `GET /v1/mailbox?wait=N` | → `{messages: [{id, payload, receivedAtMs}]}`; waits up to N s (max 30) when empty |
